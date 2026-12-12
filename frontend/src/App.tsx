@@ -1,7 +1,27 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
+import { OfflineIndicator, PWAInstallButton } from './components/PWAControls.tsx'
 import './index.css'
 
-const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+const API = import.meta.env.VITE_API_URL || ''
+
+type SafetensorsInfo = {
+  valid: boolean
+  error?: string
+  header_bytes: number
+  tensor_count: number
+  dtypes: string[]
+  sample_keys: string[]
+  inferred_architecture: string
+  is_placeholder: boolean
+  metadata: Record<string, unknown>
+}
+
+type SignatureVerification = {
+  signed: boolean
+  valid: boolean
+  key_id: string | null
+  reason: string
+}
 
 type Model = {
   id: string
@@ -9,52 +29,235 @@ type Model = {
   type: string
   base_model: string
   creator: string
+  license?: string
+  commercial_use?: boolean
+  status?: string
+  signature_valid?: boolean
+  source_node?: string
   file_hash: string
   created_at: string
   size_bytes: number
+  safetensors_info?: SafetensorsInfo | null
+}
+
+type ModelDetail = {
+  entry: Model
+  manifest: Record<string, unknown>
+  safetensors_info?: SafetensorsInfo | null
+  signature_verification?: SignatureVerification
+}
+
+type LocalNodeInfo = {
+  id: string
+  name: string
+  url: string
+  status: string
+  key_id: string
+  public_key: string
+  models: number
+}
+
+type PeerNodeInfo = {
+  node_id: string
+  name: string
+  url: string
+  trust_level: string
+  status: string
+  public_key: string
+  model_count: number
+  last_sync_at: string | null
+  last_error: string | null
+}
+
+type FederatedModelInfo = {
+  uid: string
+  node_id: string
+  node_name: string
+  remote_model_id: string
+  name: string
+  type: string
+  base_model: string
+  creator: string
+  license: string
+  commercial_use: boolean
+  file_hash: string
+  size_bytes: number
+  signature_valid: boolean
+  download_url: string
+  manifest_url: string
+  synced_at: string
 }
 
 type Dataset = {
   id: string
   name: string
   count: number
+  total_bytes?: number
   files: string[]
+  created_at?: string
+}
+
+type DatasetReadiness = {
+  dataset_id: string
+  image_count: number
+  captioned_count: number
+  duplicate_count: number
+  low_res_count: number
+  readiness_score: number
+  warnings: string[]
+  images: Array<{
+    filename: string
+    format: string
+    width: number | null
+    height: number | null
+    size_bytes: number
+    sha256: string
+    caption: string
+    duplicate_of?: string
+  }>
 }
 
 type Job = {
   job_id: string
   status: string
+  mode?: string
+  worker_id?: string | null
   progress: number
   message: string
-  model_id?: string
+  logs?: string[]
+  model_id?: string | null
+  license_warnings?: string[]
+  created_at?: string
+}
+
+type WorkerInfo = {
+  worker_id: string
+  name: string
+  hardware: { gpu?: string; vram_gb?: number | null; backend?: string }
+  status: string
+  last_seen_at: string
+}
+
+type ComposerResult = {
+  composition: Array<{
+    id: string
+    name: string
+    type: string
+    base_model: string
+    base_family: string
+    license: string
+    commercial_use: boolean
+    weight: number
+    trigger_word?: string
+  }>
+  compatible: boolean
+  base_model_families: string[]
+  warnings: string[]
+  a1111_prompt: string
+  comfyui_recipe: Record<string, unknown>
+  note: string
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function extractApiError(raw: string, fallback: string): string {
+  try {
+    const parsed = JSON.parse(raw) as { detail?: string; message?: string }
+    return parsed.detail || parsed.message || fallback
+  } catch {
+    return raw || fallback
+  }
 }
 
 function App() {
-  const [page, setPage] = useState<'home' | 'train' | 'library' | 'composer'>('home')
+  const [page, setPage] = useState<'home' | 'train' | 'library' | 'composer' | 'federation'>('home')
   const [models, setModels] = useState<Model[]>([])
   const [datasets, setDatasets] = useState<Dataset[]>([])
+  const [jobs, setJobs] = useState<Job[]>([])
+  const [workers, setWorkers] = useState<WorkerInfo[]>([])
+  const [localNode, setLocalNode] = useState<LocalNodeInfo | null>(null)
+  const [peerNodes, setPeerNodes] = useState<PeerNodeInfo[]>([])
+  const [federatedModels, setFederatedModels] = useState<FederatedModelInfo[]>([])
   const [health, setHealth] = useState<string>('checking...')
   const [job, setJob] = useState<Job | null>(null)
   const [uploading, setUploading] = useState(false)
   const [training, setTraining] = useState(false)
+  const [uploadNotice, setUploadNotice] = useState('')
+
+  // Dataset upload & workbench state
   const [datasetName, setDatasetName] = useState('My Character Dataset')
+  const [files, setFiles] = useState<FileList | null>(null)
+  const [activeDatasetDetail, setActiveDatasetDetail] = useState<{ dataset: Dataset; readiness: DatasetReadiness } | null>(null)
+  const [captionEdits, setCaptionEdits] = useState<Record<string, string>>({})
+  const [bulkPrefix, setBulkPrefix] = useState('')
+  const [savingCaptions, setSavingCaptions] = useState(false)
+
+  // Training & Rights state
   const [loraName, setLoraName] = useState('My Character LoRA')
   const [selectedDataset, setSelectedDataset] = useState('')
-  const [files, setFiles] = useState<FileList | null>(null)
-  const [composerIds, setComposerIds] = useState<string[]>([])
-  const [composerResult, setComposerResult] = useState<any>(null)
+  const [trainMode, setTrainMode] = useState<'mock' | 'worker'>('mock')
+  const [loraType, setLoraType] = useState<'character' | 'style' | 'concept'>('character')
+  const [baseModel, setBaseModel] = useState('stabilityai/stable-diffusion-xl-base-1.0')
+  const [rank, setRank] = useState(16)
+  const [steps, setSteps] = useState(500)
+  const [triggerWord, setTriggerWord] = useState('')
+  const [creatorName, setCreatorName] = useState('LoRA Commons User')
+  const [license, setLicense] = useState('CC-BY-4.0')
+  const [commercialUse, setCommercialUse] = useState(false)
+  const [allowDerivatives, setAllowDerivatives] = useState(true)
+  const [attributionRequired, setAttributionRequired] = useState(true)
+
+  // Worker pairing state
+  const [newWorkerName, setNewWorkerName] = useState('Home RTX Workstation')
+  const [pairedToken, setPairedToken] = useState<{ worker_id: string; name: string; token: string } | null>(null)
+
+  // Library search/filter & modal state
+  const [searchQuery, setSearchQuery] = useState('')
+  const [typeFilter, setTypeFilter] = useState('all')
+  const [commercialFilter, setCommercialFilter] = useState(false)
+  const [inspectedModel, setInspectedModel] = useState<ModelDetail | null>(null)
+  const [withdrawReason, setWithdrawReason] = useState('')
+  const [trustActionBusy, setTrustActionBusy] = useState(false)
+  const [inspectFileResult, setInspectFileResult] = useState<Record<string, unknown> | null>(null)
+  const [inspectingFile, setInspectingFile] = useState(false)
+
+  // Federation state
+  const [peerUrl, setPeerUrl] = useState('')
+  const [peerName, setPeerName] = useState('')
+  const [peerTrust, setPeerTrust] = useState<'community' | 'verified' | 'sandbox'>('community')
+  const [fedSearch, setFedSearch] = useState('')
+  const [fedBusy, setFedBusy] = useState(false)
+  const [fedNotice, setFedNotice] = useState('')
+
+  // Composer state
+  const [composerWeights, setComposerWeights] = useState<Record<string, number>>({})
+  const [composerResult, setComposerResult] = useState<ComposerResult | null>(null)
+  const [copiedPrompt, setCopiedPrompt] = useState(false)
   const [error, setError] = useState('')
 
   const refresh = useCallback(async () => {
     try {
-      const [h, m, d] = await Promise.all([
+      const [h, m, d, j, w, fn, fm] = await Promise.all([
         fetch(`${API}/health`).then(r => r.json()),
         fetch(`${API}/models`).then(r => r.json()),
         fetch(`${API}/datasets`).then(r => r.json()),
+        fetch(`${API}/jobs`).then(r => r.json()),
+        fetch(`${API}/workers`).then(r => r.json()),
+        fetch(`${API}/federation/nodes`).then(r => r.json()),
+        fetch(`${API}/federation/models`).then(r => r.json()),
       ])
       setHealth(h.status)
       setModels(m.models || [])
       setDatasets(d.datasets || [])
+      setJobs(j.jobs || [])
+      setWorkers(w.workers || [])
+      setLocalNode(fn.local_node || null)
+      setPeerNodes(fn.peers || [])
+      setFederatedModels(fm.models || [])
     } catch {
       setHealth('offline')
     }
@@ -66,24 +269,119 @@ function App() {
     return () => clearInterval(t)
   }, [refresh])
 
+  // Subscribe to SSE stream when viewing an active queued/running job
+  useEffect(() => {
+    if (!job || (job.status !== 'queued' && job.status !== 'running')) return
+    const es = new EventSource(`${API}/jobs/${job.job_id}/events`)
+    const handleJobEvent = (evt: MessageEvent) => {
+      try {
+        const updated = JSON.parse(evt.data) as Job
+        setJob(updated)
+        if (updated.status === 'completed' || updated.status === 'failed') {
+          es.close()
+          void refresh()
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+    es.addEventListener('job', handleJobEvent as EventListener)
+    es.onerror = () => {
+      es.close()
+    }
+    return () => es.close()
+  }, [job?.job_id, job?.status, refresh])
+
   async function handleUpload(e: React.FormEvent) {
     e.preventDefault()
     if (!files || files.length === 0) return
     setUploading(true)
     setError('')
+    setUploadNotice('')
     const fd = new FormData()
     fd.append('name', datasetName)
     Array.from(files).forEach(f => fd.append('files', f))
     try {
       const r = await fetch(`${API}/datasets/upload`, { method: 'POST', body: fd })
-      if (!r.ok) throw new Error(await r.text())
-      const data = await r.json()
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Upload failed'))
+      const data = JSON.parse(text) as { dataset_id: string; count: number; rejected?: string[] }
       setSelectedDataset(data.dataset_id)
+      const skipped = data.rejected && data.rejected.length > 0
+        ? ` (${data.rejected.length} invalid file(s) skipped)`
+        : ''
+      setUploadNotice(`Dataset ${data.dataset_id} saved with ${data.count} valid image(s)${skipped}.`)
       await refresh()
-    } catch (err: any) {
-      setError(err.message || 'Upload failed')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Upload failed')
     } finally {
       setUploading(false)
+    }
+  }
+
+  async function openDatasetWorkbench(datasetId: string) {
+    setError('')
+    try {
+      const r = await fetch(`${API}/datasets/${datasetId}/details`)
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Failed to load dataset details'))
+      const data = JSON.parse(text) as { dataset: Dataset; readiness: DatasetReadiness }
+      setActiveDatasetDetail(data)
+      const capMap: Record<string, string> = {}
+      for (const img of data.readiness.images) {
+        capMap[img.filename] = img.caption
+      }
+      setCaptionEdits(capMap)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to inspect dataset')
+    }
+  }
+
+  async function saveDatasetCaptions() {
+    if (!activeDatasetDetail) return
+    setSavingCaptions(true)
+    setError('')
+    try {
+      const r = await fetch(`${API}/datasets/${activeDatasetDetail.dataset.id}/captions`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ captions: captionEdits }),
+      })
+      if (!r.ok) throw new Error(extractApiError(await r.text(), 'Failed to save captions'))
+      await openDatasetWorkbench(activeDatasetDetail.dataset.id)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save captions')
+    } finally {
+      setSavingCaptions(false)
+    }
+  }
+
+  function applyBulkTriggerPrefix() {
+    const prefix = bulkPrefix.trim()
+    if (!prefix || !activeDatasetDetail) return
+    setCaptionEdits(prev => {
+      const next = { ...prev }
+      for (const img of activeDatasetDetail.readiness.images) {
+        const cur = (next[img.filename] ?? '').trim()
+        if (!cur) {
+          next[img.filename] = prefix
+        } else if (!cur.startsWith(prefix)) {
+          next[img.filename] = `${prefix}, ${cur}`
+        }
+      }
+      return next
+    })
+  }
+
+  async function handleDeleteDataset(id: string) {
+    setError('')
+    try {
+      const r = await fetch(`${API}/datasets/${id}`, { method: 'DELETE' })
+      if (!r.ok) throw new Error(extractApiError(await r.text(), 'Delete failed'))
+      if (selectedDataset === id) setSelectedDataset('')
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Delete failed')
     }
   }
 
@@ -103,51 +401,305 @@ function App() {
         body: JSON.stringify({
           name: loraName,
           dataset_id: selectedDataset,
-          type: 'character',
-          rank: 16,
-          alpha: 16,
-          steps: 500,
-          base_model: 'stabilityai/stable-diffusion-xl-base-1.0',
+          mode: trainMode,
+          type: loraType,
+          rank,
+          alpha: rank,
+          steps,
+          base_model: baseModel,
+          trigger_word: triggerWord,
+          creator: creatorName,
+          license,
+          attribution_required: attributionRequired,
+          permissions: {
+            personal_use: true,
+            commercial_use: commercialUse,
+            redistribution: true,
+            derivatives: allowDerivatives,
+          },
         }),
       })
-      if (!r.ok) throw new Error(await r.text())
-      const data = await r.json()
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Training failed'))
+      const data = JSON.parse(text) as Job
       setJob(data)
       await refresh()
-    } catch (err: any) {
-      setError(err.message || 'Training failed')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Training failed')
     } finally {
       setTraining(false)
     }
   }
 
+  async function handleRegisterWorker(e: React.FormEvent) {
+    e.preventDefault()
+    setError('')
+    try {
+      const r = await fetch(`${API}/workers/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newWorkerName }),
+      })
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Failed to register worker'))
+      const data = JSON.parse(text) as { worker_id: string; name: string; token: string }
+      setPairedToken(data)
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to register worker')
+    }
+  }
+
+  async function handleRevokeWorker(workerId: string) {
+    setError('')
+    try {
+      const r = await fetch(`${API}/workers/${workerId}`, { method: 'DELETE' })
+      if (!r.ok) throw new Error(extractApiError(await r.text(), 'Failed to revoke worker'))
+      if (pairedToken?.worker_id === workerId) setPairedToken(null)
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revoke worker')
+    }
+  }
+
+  async function openModelDetail(modelId: string) {
+    setError('')
+    setWithdrawReason('')
+    try {
+      const r = await fetch(`${API}/models/${modelId}`)
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Failed to load model details'))
+      setInspectedModel(JSON.parse(text) as ModelDetail)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load model details')
+    }
+  }
+
+  async function handleSignModel(modelId: string) {
+    setTrustActionBusy(true)
+    setError('')
+    try {
+      const r = await fetch(`${API}/models/${modelId}/sign`, { method: 'POST' })
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Failed to sign manifest'))
+      setInspectedModel(JSON.parse(text) as ModelDetail)
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to sign manifest')
+    } finally {
+      setTrustActionBusy(false)
+    }
+  }
+
+  async function handleWithdrawModel(modelId: string) {
+    setTrustActionBusy(true)
+    setError('')
+    try {
+      const r = await fetch(`${API}/models/${modelId}/withdraw`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: withdrawReason }),
+      })
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Failed to withdraw model'))
+      setInspectedModel(JSON.parse(text) as ModelDetail)
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to withdraw model')
+    } finally {
+      setTrustActionBusy(false)
+    }
+  }
+
+  async function handleAddPeerNode(e: React.FormEvent) {
+    e.preventDefault()
+    if (!peerUrl.trim()) return
+    setFedBusy(true)
+    setError('')
+    setFedNotice('')
+    try {
+      const r = await fetch(`${API}/federation/nodes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: peerUrl.trim(), name: peerName.trim(), trust_level: peerTrust }),
+      })
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Failed to connect peer node'))
+      const data = JSON.parse(text) as { node: PeerNodeInfo; synced_models: number; sync_error: string | null }
+      setPeerUrl('')
+      setPeerName('')
+      setFedNotice(
+        data.sync_error
+          ? `Peer saved (${data.node.name}), sync reported: ${data.sync_error}`
+          : `Connected ${data.node.name} and synced ${data.synced_models} model(s).`
+      )
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to connect peer node')
+    } finally {
+      setFedBusy(false)
+    }
+  }
+
+  async function handleSyncPeerNode(nodeId: string) {
+    setFedBusy(true)
+    setError('')
+    setFedNotice('')
+    try {
+      const r = await fetch(`${API}/federation/nodes/${nodeId}/sync`, { method: 'POST' })
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Sync failed'))
+      const data = JSON.parse(text) as { node: PeerNodeInfo; synced_models: number; error: string | null }
+      setFedNotice(
+        data.error
+          ? `${data.node.name}: ${data.error}`
+          : `Synced ${data.synced_models} model(s) from ${data.node.name}.`
+      )
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Sync failed')
+    } finally {
+      setFedBusy(false)
+    }
+  }
+
+  async function handleDeletePeerNode(nodeId: string) {
+    setError('')
+    try {
+      const r = await fetch(`${API}/federation/nodes/${nodeId}`, { method: 'DELETE' })
+      if (!r.ok) throw new Error(extractApiError(await r.text(), 'Failed to remove node'))
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove node')
+    }
+  }
+
+  async function handleMirrorFederatedModel(uid: string) {
+    setFedBusy(true)
+    setError('')
+    setFedNotice('')
+    try {
+      const r = await fetch(`${API}/federation/models/${uid}/mirror`, { method: 'POST' })
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Mirror failed'))
+      const data = JSON.parse(text) as { entry: Model }
+      setFedNotice(`Verified SHA-256 and mirrored "${data.entry.name}" into local library (${data.entry.id}).`)
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Mirror failed')
+    } finally {
+      setFedBusy(false)
+    }
+  }
+
+  async function handleInspectSafetensors(file: File | null) {
+    if (!file) return
+    setInspectingFile(true)
+    setError('')
+    const fd = new FormData()
+    fd.append('file', file)
+    try {
+      const r = await fetch(`${API}/models/inspect`, { method: 'POST', body: fd })
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Safetensors inspection failed'))
+      setInspectFileResult(JSON.parse(text) as Record<string, unknown>)
+    } catch (err) {
+      setInspectFileResult(null)
+      setError(err instanceof Error ? err.message : 'Inspection failed')
+    } finally {
+      setInspectingFile(false)
+    }
+  }
+
+  const composerIds = useMemo(() => Object.keys(composerWeights), [composerWeights])
+
+  function toggleComposerModel(id: string) {
+    setComposerWeights(prev => {
+      const next = { ...prev }
+      if (id in next) {
+        delete next[id]
+      } else {
+        next[id] = 0.8
+      }
+      return next
+    })
+  }
+
   async function runComposer() {
     if (composerIds.length === 0) return
     setError('')
+    setCopiedPrompt(false)
     try {
       const r = await fetch(`${API}/composer/preview`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ lora_ids: composerIds, weights: composerIds.map(() => 0.8) }),
+        body: JSON.stringify({
+          lora_ids: composerIds,
+          weights: composerIds.map(id => composerWeights[id] ?? 0.8),
+        }),
       })
-      if (!r.ok) throw new Error(await r.text())
-      setComposerResult(await r.json())
-    } catch (err: any) {
-      setError(err.message || 'Composer failed')
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Composer failed'))
+      setComposerResult(JSON.parse(text) as ComposerResult)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Composer failed')
     }
   }
+
+  function downloadComposerRecipe() {
+    if (!composerResult) return
+    const blob = new Blob([JSON.stringify(composerResult.comfyui_recipe, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'lora-commons-recipe.lc-recipe.json'
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  const filteredModels = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    return models.filter(m => {
+      if (typeFilter !== 'all' && m.type.toLowerCase() !== typeFilter) return false
+      if (commercialFilter && !m.commercial_use) return false
+      if (!q) return true
+      return (
+        m.name.toLowerCase().includes(q) ||
+        m.creator.toLowerCase().includes(q) ||
+        m.base_model.toLowerCase().includes(q) ||
+        (m.license ?? '').toLowerCase().includes(q)
+      )
+    })
+  }, [models, searchQuery, typeFilter, commercialFilter])
+
+  const filteredFederatedModels = useMemo(() => {
+    const q = fedSearch.trim().toLowerCase()
+    if (!q) return federatedModels
+    return federatedModels.filter(m =>
+      m.name.toLowerCase().includes(q) ||
+      m.creator.toLowerCase().includes(q) ||
+      m.base_model.toLowerCase().includes(q) ||
+      m.node_name.toLowerCase().includes(q)
+    )
+  }, [federatedModels, fedSearch])
+
+  const onlineWorkersCount = workers.filter(w => w.status === 'online').length
 
   return (
     <>
       <header className="app-header">
-        <div className="container" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div className="container" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
           <div className="brand">CLOUD <span>DYNASTY</span> · LORA COMMONS</div>
-          <nav>
-            <a href="#" className={page === 'home' ? 'active' : ''} onClick={() => setPage('home')}>Home</a>
-            <a href="#" className={page === 'train' ? 'active' : ''} onClick={() => setPage('train')}>Train</a>
-            <a href="#" className={page === 'library' ? 'active' : ''} onClick={() => setPage('library')}>Library</a>
-            <a href="#" className={page === 'composer' ? 'active' : ''} onClick={() => setPage('composer')}>Composer</a>
-          </nav>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '1.25rem', flexWrap: 'wrap' }}>
+            <nav>
+              <a href="#" className={page === 'home' ? 'active' : ''} onClick={e => { e.preventDefault(); setPage('home') }}>Home</a>
+              <a href="#" className={page === 'train' ? 'active' : ''} onClick={e => { e.preventDefault(); setPage('train') }}>Train</a>
+              <a href="#" className={page === 'library' ? 'active' : ''} onClick={e => { e.preventDefault(); setPage('library') }}>Library</a>
+              <a href="#" className={page === 'composer' ? 'active' : ''} onClick={e => { e.preventDefault(); setPage('composer') }}>Composer</a>
+              <a href="#" className={page === 'federation' ? 'active' : ''} onClick={e => { e.preventDefault(); setPage('federation') }}>Federation</a>
+            </nav>
+            <PWAInstallButton />
+          </div>
         </div>
       </header>
 
@@ -166,65 +718,189 @@ function App() {
             <h1>LoRA Commons</h1>
             <p>
               Open-source, federated, rights-aware Character & Style LoRA ecosystem.
-              Train lightweight adapters, declare rights, share across independent nodes.
+              Train on paired GPU workers, sign manifests with Ed25519, and mirror models across independent nodes.
             </p>
             <div style={{ display: 'flex', gap: '1rem', justifyContent: 'center', flexWrap: 'wrap' }}>
               <button onClick={() => setPage('train')}>Start Training</button>
               <button onClick={() => setPage('library')}>Explore Library</button>
+              <button onClick={() => setPage('federation')}>Federation Network</button>
             </div>
-            <div style={{ marginTop: '2.5rem' }}>
-              <span className="badge">API {health}</span>
-              <span className="badge" style={{ marginLeft: '0.5rem' }}>{models.length} models</span>
-              <span className="badge" style={{ marginLeft: '0.5rem' }}>{datasets.length} datasets</span>
+            <div style={{ marginTop: '2.5rem', display: 'flex', justifyContent: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <span className={`badge ${health === 'healthy' ? 'success' : ''}`}>API {health}</span>
+              <span className="badge">{models.length} models</span>
+              <span className="badge">{datasets.length} datasets</span>
+              <span className={`badge ${onlineWorkersCount > 0 ? 'success' : ''}`}>{onlineWorkersCount} GPU workers online</span>
+              <span className="badge">{peerNodes.length} peer nodes</span>
             </div>
           </section>
         )}
 
         {page === 'train' && (
           <section style={{ padding: '2.5rem 0' }}>
-            <h2 className="section-title">Dataset & Training</h2>
+            <h2 className="section-title">Dataset, Workers & Training</h2>
             <div className="grid grid-2">
-              <form className="card" onSubmit={handleUpload}>
-                <h3 style={{ marginBottom: '1rem' }}>01 · Upload Dataset</h3>
-                <label className="label">Dataset Name</label>
-                <input className="input" value={datasetName} onChange={e => setDatasetName(e.target.value)} />
-                <label className="label" style={{ marginTop: '1rem' }}>Images</label>
-                <input type="file" accept="image/*" multiple onChange={e => setFiles(e.target.files)} />
-                <button type="submit" style={{ marginTop: '1.25rem' }} disabled={uploading}>
-                  {uploading ? 'Uploading…' : 'Upload'}
-                </button>
-              </form>
+              <div className="card">
+                <form onSubmit={handleUpload}>
+                  <h3 style={{ marginBottom: '1rem' }}>01 · Upload Dataset</h3>
+                  <label className="label">Dataset Name</label>
+                  <input className="input" value={datasetName} onChange={e => setDatasetName(e.target.value)} maxLength={120} />
+                  <label className="label" style={{ marginTop: '1rem' }}>Images (JPEG, PNG, WebP, GIF · max 15 MB/file)</label>
+                  <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple onChange={e => setFiles(e.target.files)} />
+                  <button type="submit" style={{ marginTop: '1.25rem' }} disabled={uploading || !files || files.length === 0}>
+                    {uploading ? 'Validating & Uploading…' : 'Upload Dataset'}
+                  </button>
+                  {uploadNotice && (
+                    <p style={{ marginTop: '0.75rem', fontSize: '0.85rem', color: '#3EE89A' }}>{uploadNotice}</p>
+                  )}
+                </form>
+
+                {datasets.length > 0 && (
+                  <div style={{ marginTop: '1.5rem', borderTop: '1px solid var(--cd-border)', paddingTop: '1rem' }}>
+                    <label className="label">Stored Datasets ({datasets.length})</label>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      {datasets.map(d => (
+                        <div key={d.id} className="row-between" style={{ fontSize: '0.85rem', padding: '0.5rem 0.75rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)' }}>
+                          <div>
+                            <strong>{d.name}</strong>{' '}
+                            <span className="muted">({d.count} imgs · {formatBytes(d.total_bytes || 0)})</span>
+                          </div>
+                          <div style={{ display: 'flex', gap: '0.4rem' }}>
+                            <button type="button" className="btn-sm" onClick={() => openDatasetWorkbench(d.id)}>Captions & Check</button>
+                            <button type="button" className="btn-sm" onClick={() => handleDeleteDataset(d.id)}>Delete</button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <form className="card" onSubmit={handleTrain}>
-                <h3 style={{ marginBottom: '1rem' }}>02 · Configure LoRA</h3>
+                <h3 style={{ marginBottom: '1rem' }}>02 · Configure LoRA & Rights</h3>
                 <label className="label">LoRA Name</label>
-                <input className="input" value={loraName} onChange={e => setLoraName(e.target.value)} />
-                <label className="label" style={{ marginTop: '1rem' }}>Dataset</label>
-                <select className="input" value={selectedDataset} onChange={e => setSelectedDataset(e.target.value)}>
-                  <option value="">Select dataset…</option>
-                  {datasets.map(d => (
-                    <option key={d.id} value={d.id}>{d.name} ({d.count} images)</option>
-                  ))}
-                </select>
-                <p className="muted" style={{ fontSize: '0.8rem', marginTop: '0.75rem' }}>
-                  Note: Full diffusion training requires compatible GPU. This MVP runs a verified mock pipeline that exports a .safetensors + Rights Manifest.
+                <input className="input" value={loraName} onChange={e => setLoraName(e.target.value)} maxLength={120} />
+
+                <div className="grid grid-2" style={{ marginTop: '0.9rem', gap: '0.75rem' }}>
+                  <div>
+                    <label className="label">Dataset</label>
+                    <select className="input" value={selectedDataset} onChange={e => setSelectedDataset(e.target.value)}>
+                      <option value="">Select dataset…</option>
+                      {datasets.map(d => (
+                        <option key={d.id} value={d.id}>{d.name} ({d.count} imgs)</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="label">Execution Target</label>
+                    <select className="input" value={trainMode} onChange={e => setTrainMode(e.target.value as 'mock' | 'worker')}>
+                      <option value="mock">Mock Demo (Instant)</option>
+                      <option value="worker">Remote GPU Worker (Queue)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-2" style={{ marginTop: '0.9rem', gap: '0.75rem' }}>
+                  <div>
+                    <label className="label">LoRA Type</label>
+                    <select className="input" value={loraType} onChange={e => setLoraType(e.target.value as 'character' | 'style' | 'concept')}>
+                      <option value="character">Character</option>
+                      <option value="style">Style</option>
+                      <option value="concept">Concept</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="label">Base Model</label>
+                    <select className="input" value={baseModel} onChange={e => setBaseModel(e.target.value)}>
+                      <option value="stabilityai/stable-diffusion-xl-base-1.0">SDXL 1.0</option>
+                      <option value="runwayml/stable-diffusion-v1-5">SD 1.5</option>
+                      <option value="black-forest-labs/FLUX.1-dev">FLUX.1-dev</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-2" style={{ marginTop: '0.9rem', gap: '0.75rem' }}>
+                  <div>
+                    <label className="label">Rank / Alpha</label>
+                    <select className="input" value={rank} onChange={e => setRank(Number(e.target.value))}>
+                      <option value={8}>8 (Lightweight)</option>
+                      <option value={16}>16 (Balanced)</option>
+                      <option value={32}>32 (Detailed)</option>
+                      <option value={64}>64 (High Capacity)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="label">Training Steps</label>
+                    <select className="input" value={steps} onChange={e => setSteps(Number(e.target.value))}>
+                      <option value={100}>100 (Quick)</option>
+                      <option value={500}>500 (Standard)</option>
+                      <option value={1000}>1000 (Extended)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <label className="label" style={{ marginTop: '0.9rem' }}>Trigger Word (Optional)</label>
+                <input className="input" placeholder="e.g. ohwx_style" value={triggerWord} onChange={e => setTriggerWord(e.target.value)} maxLength={64} />
+
+                <div style={{ marginTop: '1.1rem', borderTop: '1px solid var(--cd-border)', paddingTop: '1rem' }}>
+                  <label className="label">Rights Declaration (Self-Declared Metadata)</label>
+                  <div className="grid grid-2" style={{ gap: '0.75rem' }}>
+                    <input className="input" placeholder="Creator name" value={creatorName} onChange={e => setCreatorName(e.target.value)} maxLength={100} />
+                    <select className="input" value={license} onChange={e => setLicense(e.target.value)}>
+                      <option value="CC-BY-4.0">CC-BY-4.0</option>
+                      <option value="CC0-1.0">CC0-1.0 (Public Domain)</option>
+                      <option value="CreativeML OpenRAIL++-M">OpenRAIL++-M</option>
+                      <option value="Non-Commercial">Custom Non-Commercial</option>
+                    </select>
+                  </div>
+                  <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', marginTop: '0.75rem', fontSize: '0.85rem' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', cursor: 'pointer' }}>
+                      <input type="checkbox" checked={commercialUse} onChange={e => setCommercialUse(e.target.checked)} />
+                      Commercial Use
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', cursor: 'pointer' }}>
+                      <input type="checkbox" checked={allowDerivatives} onChange={e => setAllowDerivatives(e.target.checked)} />
+                      Derivatives Allowed
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', cursor: 'pointer' }}>
+                      <input type="checkbox" checked={attributionRequired} onChange={e => setAttributionRequired(e.target.checked)} />
+                      Attribution Required
+                    </label>
+                  </div>
+                </div>
+
+                <p className="muted" style={{ fontSize: '0.8rem', marginTop: '0.85rem' }}>
+                  {trainMode === 'worker'
+                    ? 'Queues the job for a paired PC/Colab GPU worker running workers/lora_worker.py with live SSE progress updates.'
+                    : 'Runs an instant simulated demo pipeline that exports a placeholder .safetensors + Rights Manifest.'}
                 </p>
-                <button type="submit" style={{ marginTop: '1.25rem' }} disabled={training || !selectedDataset}>
-                  {training ? 'Training…' : 'Start Mock Training'}
+                <button type="submit" style={{ marginTop: '1rem' }} disabled={training || !selectedDataset}>
+                  {training ? 'Submitting…' : trainMode === 'worker' ? 'Queue Worker Job' : 'Start Mock Training'}
                 </button>
               </form>
             </div>
 
             {job && (
               <div className="card" style={{ marginTop: '1.5rem' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <h3>Job {job.job_id}</h3>
-                  <span className={`badge ${job.status === 'completed' ? 'success' : 'running'}`}>{job.status}</span>
+                <div className="row-between">
+                  <h3>Job {job.job_id} ({job.mode || 'mock'})</h3>
+                  <span className={`badge ${job.status === 'completed' ? 'success' : job.status === 'failed' ? 'danger' : 'running'}`}>
+                    {job.status}
+                  </span>
                 </div>
                 <p className="muted" style={{ marginTop: '0.5rem' }}>{job.message}</p>
+                {job.license_warnings && job.license_warnings.length > 0 && (
+                  <div style={{ marginTop: '0.75rem', padding: '0.6rem 0.8rem', borderRadius: '8px', border: '1px solid #e8a83e66', color: '#f0c06d', fontSize: '0.85rem' }}>
+                    {job.license_warnings.map((w, idx) => <div key={idx}>{w}</div>)}
+                  </div>
+                )}
                 <div style={{ marginTop: '0.75rem', height: '6px', background: 'var(--cd-border)', borderRadius: 999 }}>
-                  <div style={{ width: `${job.progress * 100}%`, height: '100%', background: 'var(--cd-gold)', borderRadius: 999, transition: 'width 0.4s' }} />
+                  <div style={{ width: `${Math.round(job.progress * 100)}%`, height: '100%', background: 'var(--cd-gold)', borderRadius: 999, transition: 'width 0.4s' }} />
                 </div>
+                {job.logs && job.logs.length > 0 && (
+                  <pre style={{ marginTop: '0.9rem', fontSize: '0.75rem', color: 'var(--cd-platinum)', background: 'var(--cd-midnight)', padding: '0.75rem', borderRadius: '8px', maxHeight: '150px', overflow: 'auto' }}>
+                    {job.logs.join('\n')}
+                  </pre>
+                )}
                 {job.model_id && (
                   <p style={{ marginTop: '0.75rem' }}>
                     Model published: <span className="gold">{job.model_id}</span>
@@ -232,36 +908,172 @@ function App() {
                 )}
               </div>
             )}
+
+            <div className="card" style={{ marginTop: '1.5rem' }}>
+              <h3 style={{ marginBottom: '0.75rem' }}>03 · Remote GPU Workers ({workers.length})</h3>
+              <p className="muted" style={{ fontSize: '0.85rem', marginBottom: '1rem' }}>
+                Pair a PC or cloud GPU workstation so you can manage datasets and trigger real Diffusers/PEFT LoRA training from your phone or browser.
+              </p>
+              <form onSubmit={handleRegisterWorker} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
+                <input
+                  className="input"
+                  style={{ flex: '1 1 220px' }}
+                  value={newWorkerName}
+                  onChange={e => setNewWorkerName(e.target.value)}
+                  placeholder="Worker label (e.g. Home RTX 4090)"
+                  maxLength={80}
+                />
+                <button type="submit">Generate Pairing Token</button>
+              </form>
+
+              {pairedToken && (
+                <div style={{ marginBottom: '1rem', padding: '0.9rem', borderRadius: '10px', border: '1px solid var(--cd-gold)', background: 'var(--cd-midnight)' }}>
+                  <div className="row-between" style={{ marginBottom: '0.5rem' }}>
+                    <strong className="gold">One-Time Worker Command ({pairedToken.name})</strong>
+                    <button type="button" className="btn-sm" onClick={() => setPairedToken(null)}>Dismiss</button>
+                  </div>
+                  <code style={{ display: 'block', fontSize: '0.78rem', color: 'var(--cd-silver)', wordBreak: 'break-all' }}>
+                    python workers/lora_worker.py --server {window.location.origin} --token {pairedToken.token}
+                  </code>
+                </div>
+              )}
+
+              {workers.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  {workers.map(w => (
+                    <div key={w.worker_id} className="row-between" style={{ fontSize: '0.85rem', padding: '0.5rem 0.75rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)' }}>
+                      <div>
+                        <strong>{w.name}</strong> <span className="muted">({w.worker_id})</span>
+                        {w.hardware?.gpu && <span className="muted"> · {w.hardware.gpu}{w.hardware.vram_gb ? ` (${w.hardware.vram_gb} GB)` : ''}</span>}
+                      </div>
+                      <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                        <span className={`badge ${w.status === 'online' ? 'success' : ''}`}>{w.status}</span>
+                        <button type="button" className="btn-sm" onClick={() => handleRevokeWorker(w.worker_id)}>Revoke</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {jobs.length > 0 && (
+              <div className="card" style={{ marginTop: '1.5rem' }}>
+                <h3 style={{ marginBottom: '0.75rem' }}>Persisted Training History ({jobs.length})</h3>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  {jobs.slice(0, 8).map(j => (
+                    <div key={j.job_id} className="row-between" style={{ fontSize: '0.85rem', padding: '0.5rem 0.75rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)' }}>
+                      <div>
+                        <span style={{ fontFamily: 'monospace' }}>{j.job_id}</span> [{j.mode || 'mock'}] · {j.message}
+                      </div>
+                      <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                        {j.model_id && <span className="gold">Model {j.model_id}</span>}
+                        <span className={`badge ${j.status === 'completed' ? 'success' : j.status === 'failed' ? 'danger' : 'running'}`}>{j.status}</span>
+                        <button type="button" className="btn-sm" onClick={() => setJob(j)}>Monitor</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
         )}
 
         {page === 'library' && (
           <section style={{ padding: '2.5rem 0' }}>
-            <h2 className="section-title">Commons Library</h2>
-            {models.length === 0 ? (
-              <p className="muted">No models yet. Train one to publish it here.</p>
+            <div className="row-between" style={{ marginBottom: '1.25rem' }}>
+              <h2 className="section-title" style={{ marginBottom: 0 }}>Commons Library</h2>
+              <span className="muted" style={{ fontSize: '0.85rem' }}>{filteredModels.length} of {models.length} models</span>
+            </div>
+
+            <div className="card" style={{ marginBottom: '1.25rem', display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <input
+                className="input"
+                style={{ flex: '1 1 220px' }}
+                placeholder="Search by name, creator, base model, or license…"
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+              />
+              <select className="input" style={{ width: 'auto', minWidth: '140px' }} value={typeFilter} onChange={e => setTypeFilter(e.target.value)}>
+                <option value="all">All Types</option>
+                <option value="character">Character</option>
+                <option value="style">Style</option>
+                <option value="concept">Concept</option>
+              </select>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                <input type="checkbox" checked={commercialFilter} onChange={e => setCommercialFilter(e.target.checked)} />
+                Commercial OK
+              </label>
+            </div>
+
+            {filteredModels.length === 0 ? (
+              <p className="muted">No matching models found.</p>
             ) : (
               <div className="grid grid-2">
-                {models.map(m => (
-                  <div key={m.id} className="card">
-                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                      <h3>{m.name}</h3>
-                      <span className="badge">{m.type}</span>
+                {filteredModels.map(m => {
+                  const isPlaceholder = m.safetensors_info?.is_placeholder ?? true
+                  const isWithdrawn = m.status === 'withdrawn'
+                  return (
+                    <div key={m.id} className="card" style={{ opacity: isWithdrawn ? 0.72 : 1 }}>
+                      <div className="row-between">
+                        <h3>{m.name}</h3>
+                        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                          <span className="badge">{m.type}</span>
+                          {isWithdrawn ? (
+                            <span className="badge danger">Withdrawn</span>
+                          ) : (
+                            <span className={`badge ${m.signature_valid ? 'success' : 'warn'}`}>
+                              {m.signature_valid ? 'Ed25519 Signed' : 'Unsigned'}
+                            </span>
+                          )}
+                          <span className={`badge ${isPlaceholder ? 'warn' : 'success'}`}>
+                            {isPlaceholder ? 'Demo Placeholder' : `${m.safetensors_info?.tensor_count} Tensors`}
+                          </span>
+                        </div>
+                      </div>
+                      <p className="muted" style={{ fontSize: '0.85rem', marginTop: '0.4rem' }}>
+                        {m.base_model} · {m.creator}
+                        {m.source_node && m.source_node !== 'local' ? ` · Mirrored from ${m.source_node}` : ''}
+                      </p>
+                      <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginTop: '0.6rem' }}>
+                        <span className="badge">{m.license || 'CC-BY-4.0'}</span>
+                        <span className={`badge ${m.commercial_use ? 'success' : ''}`}>
+                          {m.commercial_use ? 'Commercial OK' : 'Non-Commercial'}
+                        </span>
+                        <span className="badge">{formatBytes(m.size_bytes)}</span>
+                      </div>
+                      <p style={{ fontSize: '0.75rem', fontFamily: 'monospace', marginTop: '0.6rem', color: 'var(--cd-platinum)' }}>
+                        {m.file_hash?.slice(0, 28)}…
+                      </p>
+                      <div style={{ marginTop: '1rem', display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+                        <button type="button" className="btn-sm" onClick={() => openModelDetail(m.id)}>Inspect</button>
+                        {!isWithdrawn && (
+                          <a className="btn btn-sm" href={`${API}/models/${m.id}/download`} target="_blank" rel="noreferrer">Download</a>
+                        )}
+                        <a className="btn btn-sm" href={`${API}/models/${m.id}/manifest`} target="_blank" rel="noreferrer">Manifest</a>
+                      </div>
                     </div>
-                    <p className="muted" style={{ fontSize: '0.85rem', marginTop: '0.4rem' }}>
-                      {m.base_model} · {m.creator}
-                    </p>
-                    <p style={{ fontSize: '0.75rem', fontFamily: 'monospace', marginTop: '0.5rem', color: 'var(--cd-platinum)' }}>
-                      {m.file_hash?.slice(0, 24)}…
-                    </p>
-                    <div style={{ marginTop: '1rem', display: 'flex', gap: '0.75rem' }}>
-                      <a className="btn" href={`${API}/models/${m.id}/download`} target="_blank" rel="noreferrer">Download</a>
-                      <a className="btn" href={`${API}/models/${m.id}/manifest`} target="_blank" rel="noreferrer">Manifest</a>
-                    </div>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
+
+            <div className="card" style={{ marginTop: '1.75rem' }}>
+              <h3 style={{ marginBottom: '0.5rem' }}>Safetensors Header Inspector</h3>
+              <p className="muted" style={{ fontSize: '0.85rem', marginBottom: '0.85rem' }}>
+                Safely inspect any local .safetensors file header (reads metadata and tensor keys only; never executes weights).
+              </p>
+              <input
+                type="file"
+                accept=".safetensors"
+                disabled={inspectingFile}
+                onChange={e => handleInspectSafetensors(e.target.files?.[0] ?? null)}
+              />
+              {inspectFileResult && (
+                <pre style={{ marginTop: '1rem', fontSize: '0.8rem', color: 'var(--cd-silver)', overflow: 'auto', maxHeight: '260px' }}>
+                  {JSON.stringify(inspectFileResult, null, 2)}
+                </pre>
+              )}
+            </div>
           </section>
         )}
 
@@ -270,43 +1082,406 @@ function App() {
             <h2 className="section-title">LoRA Composer</h2>
             <div className="card">
               <p className="muted" style={{ marginBottom: '1rem' }}>
-                Select one or more published LoRAs for a composition preview (metadata only in MVP).
+                Select published LoRAs, tune individual adapter weights, check base-model compatibility, and export a composition recipe.
               </p>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '1rem' }}>
-                {models.map(m => {
-                  const on = composerIds.includes(m.id)
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '1.25rem' }}>
+                {models.filter(m => m.status !== 'withdrawn').map(m => {
+                  const on = m.id in composerWeights
                   return (
                     <button
                       key={m.id}
                       type="button"
+                      className="btn-sm"
                       style={{ borderColor: on ? 'var(--cd-gold)' : undefined, color: on ? 'var(--cd-gold)' : undefined }}
-                      onClick={() =>
-                        setComposerIds(prev =>
-                          on ? prev.filter(id => id !== m.id) : [...prev, m.id]
-                        )
-                      }
+                      onClick={() => toggleComposerModel(m.id)}
                     >
-                      {m.name}
+                      {on ? '✓ ' : ''}{m.name}
                     </button>
                   )
                 })}
               </div>
+
+              {composerIds.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', marginBottom: '1.25rem' }}>
+                  {composerIds.map(id => {
+                    const model = models.find(m => m.id === id)
+                    if (!model) return null
+                    const w = composerWeights[id] ?? 0.8
+                    return (
+                      <div key={id} style={{ padding: '0.75rem 1rem', background: 'var(--cd-midnight)', borderRadius: '10px', border: '1px solid var(--cd-border)' }}>
+                        <div className="row-between" style={{ marginBottom: '0.4rem' }}>
+                          <div>
+                            <strong>{model.name}</strong>{' '}
+                            <span className="muted" style={{ fontSize: '0.8rem' }}>({model.base_model})</span>
+                          </div>
+                          <span className="gold" style={{ fontFamily: 'monospace' }}>weight: {w.toFixed(2)}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-1}
+                          max={2}
+                          step={0.05}
+                          value={w}
+                          onChange={e => {
+                            const val = Number(e.target.value)
+                            setComposerWeights(prev => ({ ...prev, [id]: val }))
+                          }}
+                        />
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+
               <button onClick={runComposer} disabled={composerIds.length === 0}>Preview Composition</button>
+
               {composerResult && (
-                <pre style={{ marginTop: '1.25rem', fontSize: '0.8rem', color: 'var(--cd-silver)', overflow: 'auto' }}>
-                  {JSON.stringify(composerResult, null, 2)}
-                </pre>
+                <div style={{ marginTop: '1.5rem', borderTop: '1px solid var(--cd-border)', paddingTop: '1.25rem' }}>
+                  <div className="row-between" style={{ marginBottom: '0.75rem' }}>
+                    <span className={`badge ${composerResult.compatible ? 'success' : 'danger'}`}>
+                      {composerResult.compatible ? 'Compatible Architecture' : 'Base Model Mismatch'}
+                    </span>
+                    <button type="button" className="btn-sm" onClick={downloadComposerRecipe}>Export Recipe JSON</button>
+                  </div>
+
+                  {composerResult.warnings.length > 0 && (
+                    <div style={{ marginBottom: '1rem', padding: '0.75rem', borderRadius: '8px', border: '1px solid #e8a83e66', color: '#f0c06d', fontSize: '0.85rem' }}>
+                      {composerResult.warnings.map((w, idx) => <div key={idx}>{w}</div>)}
+                    </div>
+                  )}
+
+                  <label className="label">Prompt Token Snippet</label>
+                  <div className="row-between" style={{ padding: '0.6rem 0.8rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)', marginBottom: '1rem' }}>
+                    <code style={{ fontSize: '0.8rem', color: 'var(--cd-silver)', wordBreak: 'break-all' }}>
+                      {composerResult.a1111_prompt}
+                    </code>
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(composerResult.a1111_prompt)
+                        setCopiedPrompt(true)
+                      }}
+                    >
+                      {copiedPrompt ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+
+                  <pre style={{ fontSize: '0.8rem', color: 'var(--cd-silver)', overflow: 'auto' }}>
+                    {JSON.stringify(composerResult, null, 2)}
+                  </pre>
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+        {page === 'federation' && (
+          <section style={{ padding: '2.5rem 0' }}>
+            <h2 className="section-title">Federation & Cryptographic Trust</h2>
+
+            {fedNotice && (
+              <div className="card" style={{ marginBottom: '1.25rem', borderColor: 'var(--cd-gold)', color: '#f0d8a8' }}>
+                {fedNotice}
+              </div>
+            )}
+
+            <div className="grid grid-2">
+              <div className="card">
+                <h3 style={{ marginBottom: '0.75rem' }}>01 · Local Node Identity (Ed25519)</h3>
+                <p className="muted" style={{ fontSize: '0.85rem', marginBottom: '1rem' }}>
+                  Every trained LoRA manifest on this node is canonically signed with this Ed25519 keypair to verify file integrity across federation mirrors.
+                </p>
+                <div style={{ padding: '0.8rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)', fontSize: '0.82rem' }}>
+                  <div><strong>Node:</strong> {localNode?.name || 'Local Cloud Dynasty Node'}</div>
+                  <div style={{ marginTop: '0.35rem' }}>
+                    <strong>Key ID:</strong>{' '}
+                    <span className="gold" style={{ fontFamily: 'monospace' }}>{localNode?.key_id || 'loading…'}</span>
+                  </div>
+                  <div style={{ marginTop: '0.35rem' }}>
+                    <strong>Active Catalog Models:</strong> {localNode?.models ?? models.length}
+                  </div>
+                </div>
+                <div style={{ marginTop: '1rem', display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+                  <a className="btn btn-sm" href={`${API}/federation/catalog.json`} target="_blank" rel="noreferrer">
+                    View Public Catalog JSON
+                  </a>
+                </div>
+              </div>
+
+              <form className="card" onSubmit={handleAddPeerNode}>
+                <h3 style={{ marginBottom: '0.75rem' }}>02 · Connect Peer Node</h3>
+                <p className="muted" style={{ fontSize: '0.85rem', marginBottom: '1rem' }}>
+                  Enter a public LoRA Commons node URL (private, loopback, and metadata IPs are automatically blocked).
+                </p>
+                <label className="label">Peer Node Base URL</label>
+                <input
+                  className="input"
+                  placeholder="https://commons.example.org"
+                  value={peerUrl}
+                  onChange={e => setPeerUrl(e.target.value)}
+                />
+                <div className="grid grid-2" style={{ marginTop: '0.8rem', gap: '0.75rem' }}>
+                  <div>
+                    <label className="label">Display Name (Optional)</label>
+                    <input
+                      className="input"
+                      placeholder="Studio Alpha Node"
+                      value={peerName}
+                      onChange={e => setPeerName(e.target.value)}
+                      maxLength={100}
+                    />
+                  </div>
+                  <div>
+                    <label className="label">Trust Tier</label>
+                    <select className="input" value={peerTrust} onChange={e => setPeerTrust(e.target.value as 'community' | 'verified' | 'sandbox')}>
+                      <option value="community">Community</option>
+                      <option value="verified">Verified Partner</option>
+                      <option value="sandbox">Sandbox</option>
+                    </select>
+                  </div>
+                </div>
+                <button type="submit" style={{ marginTop: '1rem' }} disabled={fedBusy || !peerUrl.trim()}>
+                  {fedBusy ? 'Syncing…' : 'Connect & Sync Catalog'}
+                </button>
+              </form>
+            </div>
+
+            <div className="card" style={{ marginTop: '1.5rem' }}>
+              <h3 style={{ marginBottom: '0.85rem' }}>Connected Peer Nodes ({peerNodes.length})</h3>
+              {peerNodes.length === 0 ? (
+                <p className="muted" style={{ fontSize: '0.9rem' }}>
+                  No peer nodes connected yet. Add a remote LoRA Commons instance above to discover and mirror community adapters.
+                </p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                  {peerNodes.map(n => (
+                    <div key={n.node_id} className="row-between" style={{ padding: '0.75rem 0.9rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)', fontSize: '0.85rem' }}>
+                      <div>
+                        <strong>{n.name}</strong>{' '}
+                        <span className="muted" style={{ fontFamily: 'monospace' }}>{n.url}</span>
+                        {n.last_error && (
+                          <div style={{ color: '#ff9c9c', fontSize: '0.78rem', marginTop: '0.2rem' }}>{n.last_error}</div>
+                        )}
+                      </div>
+                      <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                        <span className="badge">{n.trust_level}</span>
+                        <span className="badge">{n.model_count} models</span>
+                        <span className={`badge ${n.status === 'online' ? 'success' : 'danger'}`}>{n.status}</span>
+                        <button type="button" className="btn-sm" disabled={fedBusy} onClick={() => handleSyncPeerNode(n.node_id)}>Sync</button>
+                        <button type="button" className="btn-sm" onClick={() => handleDeletePeerNode(n.node_id)}>Remove</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="card" style={{ marginTop: '1.5rem' }}>
+              <div className="row-between" style={{ marginBottom: '1rem' }}>
+                <h3 style={{ marginBottom: 0 }}>Federated Model Discovery ({filteredFederatedModels.length})</h3>
+                <input
+                  className="input"
+                  style={{ maxWidth: '300px' }}
+                  placeholder="Filter remote LoRAs…"
+                  value={fedSearch}
+                  onChange={e => setFedSearch(e.target.value)}
+                />
+              </div>
+
+              {filteredFederatedModels.length === 0 ? (
+                <p className="muted" style={{ fontSize: '0.9rem' }}>No remote federated models synced yet.</p>
+              ) : (
+                <div className="grid grid-2">
+                  {filteredFederatedModels.map(fm => (
+                    <div key={fm.uid} style={{ padding: '1rem', background: 'var(--cd-midnight)', borderRadius: '10px', border: '1px solid var(--cd-border)' }}>
+                      <div className="row-between">
+                        <strong>{fm.name}</strong>
+                        <span className={`badge ${fm.signature_valid ? 'success' : 'warn'}`}>
+                          {fm.signature_valid ? 'Ed25519 Verified' : 'Unsigned'}
+                        </span>
+                      </div>
+                      <p className="muted" style={{ fontSize: '0.82rem', marginTop: '0.35rem' }}>
+                        {fm.node_name} · {fm.base_model} · {fm.creator}
+                      </p>
+                      <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginTop: '0.5rem' }}>
+                        <span className="badge">{fm.license}</span>
+                        <span className="badge">{formatBytes(fm.size_bytes)}</span>
+                      </div>
+                      <p style={{ fontSize: '0.73rem', fontFamily: 'monospace', color: 'var(--cd-platinum)', marginTop: '0.5rem' }}>
+                        {fm.file_hash.slice(0, 30)}…
+                      </p>
+                      <div style={{ marginTop: '0.85rem' }}>
+                        <button type="button" className="btn-sm" disabled={fedBusy} onClick={() => handleMirrorFederatedModel(fm.uid)}>
+                          Mirror to Local Library
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           </section>
         )}
       </main>
 
+      {activeDatasetDetail && (
+        <div className="modal-backdrop" onClick={() => setActiveDatasetDetail(null)}>
+          <div className="card modal-panel" onClick={e => e.stopPropagation()}>
+            <div className="row-between" style={{ marginBottom: '1rem' }}>
+              <div>
+                <h3>{activeDatasetDetail.dataset.name} · Dataset Workbench</h3>
+                <p className="muted" style={{ fontSize: '0.85rem' }}>
+                  {activeDatasetDetail.readiness.image_count} images · {activeDatasetDetail.readiness.captioned_count} captioned
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                <span className={`badge ${activeDatasetDetail.readiness.readiness_score >= 75 ? 'success' : 'warn'}`}>
+                  Readiness {activeDatasetDetail.readiness.readiness_score}/100
+                </span>
+                <button type="button" className="btn-sm" onClick={() => setActiveDatasetDetail(null)}>Close</button>
+              </div>
+            </div>
+
+            {activeDatasetDetail.readiness.warnings.length > 0 && (
+              <div style={{ marginBottom: '1rem', padding: '0.7rem 0.9rem', borderRadius: '8px', border: '1px solid #e8a83e66', color: '#f0c06d', fontSize: '0.82rem' }}>
+                {activeDatasetDetail.readiness.warnings.map((w, idx) => <div key={idx}>• {w}</div>)}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
+              <input
+                className="input"
+                style={{ flex: '1 1 200px' }}
+                placeholder="Bulk trigger word / prefix (e.g. ohwx person)"
+                value={bulkPrefix}
+                onChange={e => setBulkPrefix(e.target.value)}
+              />
+              <button type="button" className="btn-sm" onClick={applyBulkTriggerPrefix}>Apply Prefix</button>
+              <button type="button" className="btn-sm" onClick={saveDatasetCaptions} disabled={savingCaptions}>
+                {savingCaptions ? 'Saving…' : 'Save Captions'}
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+              {activeDatasetDetail.readiness.images.map(img => (
+                <div key={img.filename} style={{ display: 'flex', gap: '0.85rem', alignItems: 'center', padding: '0.6rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)' }}>
+                  <img
+                    src={`${API}/datasets/${activeDatasetDetail.dataset.id}/files/${encodeURIComponent(img.filename)}`}
+                    alt={img.filename}
+                    style={{ width: '56px', height: '56px', objectFit: 'cover', borderRadius: '6px', flexShrink: 0 }}
+                  />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="row-between" style={{ marginBottom: '0.35rem', fontSize: '0.8rem' }}>
+                      <strong>{img.filename}</strong>
+                      <span className="muted">
+                        {img.width && img.height ? `${img.width}×${img.height}` : img.format} · {formatBytes(img.size_bytes)}
+                        {img.duplicate_of ? ` · DUP of ${img.duplicate_of}` : ''}
+                      </span>
+                    </div>
+                    <input
+                      className="input"
+                      style={{ padding: '0.45rem 0.7rem', fontSize: '0.85rem' }}
+                      placeholder="Describe subject, pose, lighting, or style…"
+                      value={captionEdits[img.filename] ?? ''}
+                      onChange={e => setCaptionEdits(prev => ({ ...prev, [img.filename]: e.target.value }))}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {inspectedModel && (
+        <div className="modal-backdrop" onClick={() => setInspectedModel(null)}>
+          <div className="card modal-panel" onClick={e => e.stopPropagation()}>
+            <div className="row-between" style={{ marginBottom: '1rem' }}>
+              <div>
+                <h3>{inspectedModel.entry.name}</h3>
+                <p className="muted" style={{ fontSize: '0.85rem' }}>
+                  ID: {inspectedModel.entry.id} · {inspectedModel.entry.base_model}
+                </p>
+              </div>
+              <button type="button" className="btn-sm" onClick={() => setInspectedModel(null)}>Close</button>
+            </div>
+
+            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
+              <span className="badge">{inspectedModel.entry.type}</span>
+              <span className="badge">{inspectedModel.entry.license || 'CC-BY-4.0'}</span>
+              <span className={`badge ${inspectedModel.entry.status === 'withdrawn' ? 'danger' : inspectedModel.signature_verification?.valid ? 'success' : 'warn'}`}>
+                {inspectedModel.entry.status === 'withdrawn'
+                  ? 'Withdrawn'
+                  : inspectedModel.signature_verification?.valid
+                    ? `Ed25519 Verified (${inspectedModel.signature_verification.key_id})`
+                    : inspectedModel.signature_verification?.reason || 'Unsigned'}
+              </span>
+              <span className={`badge ${inspectedModel.safetensors_info?.is_placeholder ? 'warn' : 'success'}`}>
+                {inspectedModel.safetensors_info?.inferred_architecture || 'Unknown'}
+              </span>
+            </div>
+
+            <div style={{ padding: '0.85rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)', marginBottom: '1rem' }}>
+              <label className="label">Trust & Consent Governance</label>
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                {!inspectedModel.signature_verification?.valid && (
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    disabled={trustActionBusy}
+                    onClick={() => handleSignModel(inspectedModel.entry.id)}
+                  >
+                    Sign Manifest (Ed25519)
+                  </button>
+                )}
+                {inspectedModel.entry.status !== 'withdrawn' && (
+                  <>
+                    <input
+                      className="input"
+                      style={{ flex: '1 1 200px', padding: '0.45rem 0.7rem', fontSize: '0.82rem' }}
+                      placeholder="Reason for withdrawal (optional)"
+                      value={withdrawReason}
+                      onChange={e => setWithdrawReason(e.target.value)}
+                      maxLength={300}
+                    />
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      style={{ borderColor: '#c85050', color: '#ff9c9c' }}
+                      disabled={trustActionBusy}
+                      onClick={() => handleWithdrawModel(inspectedModel.entry.id)}
+                    >
+                      Withdraw / Takedown
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <label className="label">Full SHA-256 Digest</label>
+            <p style={{ fontFamily: 'monospace', fontSize: '0.78rem', wordBreak: 'break-all', marginBottom: '1rem', color: 'var(--cd-silver)' }}>
+              {inspectedModel.entry.file_hash}
+            </p>
+
+            <label className="label">Safetensors Inspection</label>
+            <pre style={{ fontSize: '0.78rem', color: 'var(--cd-silver)', background: 'var(--cd-midnight)', padding: '0.75rem', borderRadius: '8px', overflow: 'auto', marginBottom: '1rem' }}>
+              {JSON.stringify(inspectedModel.safetensors_info, null, 2)}
+            </pre>
+
+            <label className="label">Rights & Provenance Manifest (Self-Declared)</label>
+            <pre style={{ fontSize: '0.78rem', color: 'var(--cd-silver)', background: 'var(--cd-midnight)', padding: '0.75rem', borderRadius: '8px', overflow: 'auto', maxHeight: '220px' }}>
+              {JSON.stringify(inspectedModel.manifest, null, 2)}
+            </pre>
+          </div>
+        </div>
+      )}
+
       <footer>
         <div className="dynasty">CLOUD DYNASTY</div>
         <div>Beyond Boundaries. Beyond Time.</div>
-        <div style={{ marginTop: '0.5rem' }}>LoRA Commons · Open · Federated · Rights-Aware · Mobile-First</div>
+        <div style={{ marginTop: '0.5rem' }}>LoRA Commons · Open · Federated · Rights-Aware · Offline PWA</div>
       </footer>
+      <OfflineIndicator />
     </>
   )
 }

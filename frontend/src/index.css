@@ -104,6 +104,46 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
 }
 .badge.success { border-color: #3EE89A44; color: #3EE89A; }
 .badge.running { border-color: var(--cd-gold); color: var(--cd-gold); }
+.badge.warn { border-color: #e8a83e55; color: #f0c06d; }
+.badge.danger { border-color: #c8505066; color: #ff9c9c; }
+
+.btn-sm {
+  padding: 0.4rem 0.85rem;
+  font-size: 0.75rem;
+  border-radius: 10px;
+}
+
+.row-between {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(3, 5, 9, 0.82);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+
+.modal-panel {
+  width: 100%;
+  max-width: 680px;
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+input[type="range"] {
+  accent-color: var(--cd-gold);
+  width: 100%;
+}
 
 header.app-header {
   position: sticky; top: 0; z-index: 50;

@@ -1,0 +1,5 @@
+{
+  "name": "LoRA Commons · Cloud Dynasty",
+  "description": "Open-source, federated, rights-aware Character & Style LoRA ecosystem. Train lightweight adapters, declare rights, share across independent nodes.",
+  "requestFramePermissions": []
+}
