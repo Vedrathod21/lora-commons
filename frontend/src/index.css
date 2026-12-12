@@ -1,0 +1,162 @@
+/* Cloud Dynasty Design Tokens — LoRA Commons Edition */
+:root {
+  --cd-black: #030509;
+  --cd-midnight: #080F1D;
+  --cd-surface: #101827;
+  --cd-ivory: #F4F3EF;
+  --cd-muted: #929CAB;
+  --cd-silver: #D9E0E8;
+  --cd-platinum: #AAB7C8;
+  --cd-gold: #C8A96B;
+  --cd-blue: #315D91;
+  --cd-violet: #6550A0;
+  --cd-border: #252F3D;
+  --cd-radius: 14px;
+  --cd-transition: 400ms ease;
+  --cd-shadow: 0 20px 60px #00000055;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body, #root {
+  min-height: 100%;
+  background: var(--cd-black);
+  color: var(--cd-ivory);
+  font-family: "Manrope", system-ui, -apple-system, sans-serif;
+  line-height: 1.5;
+}
+
+h1, h2, h3 {
+  font-family: "Cormorant Garamond", "Georgia", serif;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+a { color: var(--cd-gold); text-decoration: none; transition: color var(--cd-transition); }
+a:hover { color: var(--cd-silver); }
+
+button, .btn {
+  font-family: "Space Grotesk", system-ui, sans-serif;
+  background: transparent;
+  border: 1px solid var(--cd-platinum);
+  color: var(--cd-ivory);
+  padding: 0.7rem 1.4rem;
+  border-radius: var(--cd-radius);
+  cursor: pointer;
+  transition: all var(--cd-transition);
+  font-size: 0.9rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+button:hover, .btn:hover {
+  border-color: var(--cd-gold);
+  color: var(--cd-gold);
+  box-shadow: 0 0 20px rgba(200, 169, 107, 0.15);
+}
+button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+.card {
+  background: var(--cd-surface);
+  border: 1px solid var(--cd-border);
+  border-radius: var(--cd-radius);
+  padding: 1.5rem;
+  box-shadow: var(--cd-shadow);
+}
+
+.container { max-width: 1200px; margin: 0 auto; padding: 0 1.5rem; }
+.muted { color: var(--cd-muted); }
+.gold { color: var(--cd-gold); }
+
+.input, select, textarea {
+  width: 100%;
+  background: var(--cd-midnight);
+  border: 1px solid var(--cd-border);
+  color: var(--cd-ivory);
+  padding: 0.75rem 1rem;
+  border-radius: 10px;
+  font-size: 0.95rem;
+  outline: none;
+}
+.input:focus, select:focus, textarea:focus { border-color: var(--cd-gold); }
+
+.label {
+  display: block;
+  font-size: 0.75rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--cd-muted);
+  margin-bottom: 0.4rem;
+  font-family: "IBM Plex Mono", monospace;
+}
+
+.grid { display: grid; gap: 1.25rem; }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+
+.badge {
+  display: inline-block;
+  font-size: 0.7rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 0.25rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--cd-border);
+  color: var(--cd-platinum);
+}
+.badge.success { border-color: #3EE89A44; color: #3EE89A; }
+.badge.running { border-color: var(--cd-gold); color: var(--cd-gold); }
+
+header.app-header {
+  position: sticky; top: 0; z-index: 50;
+  background: rgba(3, 5, 9, 0.85);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--cd-border);
+  padding: 1rem 0;
+}
+header .brand {
+  font-family: "Cormorant Garamond", serif;
+  font-size: 1.5rem;
+  letter-spacing: 0.15em;
+  color: var(--cd-silver);
+}
+header .brand span { color: var(--cd-gold); }
+nav { display: flex; gap: 1.5rem; align-items: center; }
+nav a {
+  font-size: 0.8rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--cd-muted);
+}
+nav a.active, nav a:hover { color: var(--cd-ivory); }
+
+.hero { padding: 4rem 0 3rem; text-align: center; }
+.hero h1 { font-size: clamp(2.2rem, 5vw, 3.6rem); margin-bottom: 0.75rem; }
+.hero p { color: var(--cd-muted); max-width: 540px; margin: 0 auto 2rem; font-size: 1.05rem; }
+
+.section-title {
+  font-size: 1.6rem;
+  margin-bottom: 1.25rem;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.section-title::before {
+  content: "";
+  width: 28px;
+  height: 1px;
+  background: var(--cd-gold);
+}
+
+footer {
+  margin-top: 4rem;
+  padding: 2.5rem 0;
+  border-top: 1px solid var(--cd-border);
+  text-align: center;
+  color: var(--cd-muted);
+  font-size: 0.85rem;
+}
+footer .dynasty {
+  font-family: "Cormorant Garamond", serif;
+  letter-spacing: 0.2em;
+  color: var(--cd-platinum);
+  margin-bottom: 0.5rem;
+}

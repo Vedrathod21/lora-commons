@@ -1,0 +1,28 @@
+{
+  "name": "Test Character LoRA",
+  "version": "1.0.0",
+  "type": "character",
+  "base_model": "stable-diffusion-xl-base-1.0",
+  "format": "safetensors",
+  "creator": "LoRA Commons User",
+  "license": "CC-BY-4.0",
+  "permissions": {
+    "personal_use": true,
+    "commercial_use": false,
+    "redistribution": true,
+    "derivatives": true
+  },
+  "attribution_required": true,
+  "dataset_provenance": [
+    "c62a36df"
+  ],
+  "parent_models": [],
+  "file_hash": "sha256:2c9ad0b5ed9ae117f65feecc9edb8104ba45588dd62df6b3da7c00a1092c9b7a",
+  "signature": null,
+  "created_at": "2026-12-12T05:26:42.172071+00:00",
+  "cloud_dynasty": {
+    "brand": "Cloud Dynasty",
+    "project": "LoRA Commons",
+    "edition": "MVP-0.1"
+  }
+}
