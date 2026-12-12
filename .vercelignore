@@ -1,0 +1,4 @@
+workers/
+tests/
+data/lora_commons.db*
+data/node_keys/

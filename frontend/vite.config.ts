@@ -4,7 +4,21 @@ import { VitePWA } from 'vite-plugin-pwa'
 
 // https://vite.dev/config/
 export default defineConfig({
+  server: {
+    hmr: false,
+  },
   plugins: [
+    {
+      name: 'disable-hmr-websocket',
+      apply: 'serve',
+      transform(code, id) {
+        if (!id.replace(/\\/g, '/').endsWith('/vite/dist/client/client.mjs')) return null
+        return code.replace(
+          /const transport = normalizeModuleRunnerTransport\(\(\(\) => \{[\s\S]*?\}\)\(\)\);/,
+          'const transport = normalizeModuleRunnerTransport({ async connect() {}, async disconnect() {}, send() {} });'
+        )
+      },
+    },
     react(),
     VitePWA({
       registerType: 'autoUpdate',
