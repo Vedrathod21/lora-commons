@@ -25,7 +25,8 @@ Many users and developers face challenges such as:
 - **Safetensors Header Inspector**: Inspect tensor counts, dtypes, metadata, and inferred architecture (`SDXL`, `SD1.5`, `FLUX`) using a bounded pure-JS parser without executing model weights.
 - **Rights Manifest & Ed25519 Cryptographic Trust**: Automatically sign manifests with node Ed25519 keys, detect manifest tampering, and enforce creator consent withdrawal (`POST /models/:id/withdraw` returning `410 Gone`).
 - **Cross-Node Federation & Verifiable Mirroring**: Expose a `/federation/catalog.json` feed, connect peer nodes behind SSRF protection (blocking loopback, private, and cloud metadata IPs), and mirror remote LoRAs with strict SHA-256 + Safetensors validation.
-- **LoRA Composer**: Select active models, adjust adapter strength weights, detect base-model compatibility mismatches and commercial license conflicts, and export `.lc-recipe.json` ComfyUI recipes or A1111 prompt tokens.
+- **Rights-Aware Composition Engine (RACE v2.0)**: Evaluate technical vs. licensing compatibility independently across 6 operations (`local_composition`, `saving_recipe`, `weight_export`, `model_publishing`, `commercial_use`, `redistribution`), detect tampered hashes/signatures, require explicit obligation acknowledgements, and sign backward-compatible **Rights Manifest v2.0** artifacts with full parent provenance preservation.
+- **LoRA Composer**: Select active models, adjust adapter strength weights, run RACE evaluations, copy A1111 prompt tokens, and export `.lc-recipe.json` ComfyUI recipes or Rights Manifest v2.0 files.
 - **Installable Offline-Ready PWA**: Built with `vite-plugin-pwa`, Workbox runtime caching, custom PNG & Apple Touch icons, an in-app install button, and an offline connectivity indicator.
 
 ---
@@ -85,8 +86,16 @@ npm start
      ```
      *(Pass `--backend dry-run` to test worker execution on CPU-only machines.)*
 3. **Inspect, Sign & Govern Models**: Visit **Library** to search models, upload any local `.safetensors` file for safe header inspection, verify Ed25519 signatures, or issue a creator withdrawal/takedown.
-4. **Compose Multi-LoRA Recipes**: Use **Composer** to tune adapter strength sliders, validate architecture compatibility, copy prompt tokens, or export `.lc-recipe.json`.
+4. **Compose Multi-LoRA Recipes with RACE**: Use **Composer** to tune adapter strength sliders, choose a target operation, toggle Strict Trust mode, review per-adapter licensing & Ed25519/SHA-256 verification status, confirm required acknowledgements, and create a signed **Rights Manifest v2.0** (metadata & provenance recipe; full tensor weight merging requires an external Diffusers/ComfyUI GPU pipeline).
 5. **Connect Peer Nodes**: Open **Federation** to inspect your node's Ed25519 Key ID, connect public peer nodes, sync remote catalogs, and mirror verified models locally.
+
+### RACE Documentation
+
+- [RACE Architecture](docs/RACE_ARCHITECTURE.md)
+- [License Compatibility Rules](docs/LICENSE_COMPATIBILITY.md)
+- [Rights Manifest v2.0 Schema](docs/RIGHTS_MANIFEST_V2.md)
+- [RACE API Reference](docs/API_RACE.md)
+- [SQLite Migrations](docs/MIGRATIONS.md)
 
 ---
 
@@ -99,9 +108,9 @@ The project follows a modular architecture:
 - **Processing Layer**:
   Dataset intelligence & readiness scorer (`datasetIntel.ts`), bounded pure-JS Safetensors parser (`safetensors.ts`), canonical JSON & Ed25519 cryptographic signing/verification (`cryptoTrust.ts`), remote worker polling/heartbeat/SSE telemetry, and remote catalog fetching (`federation.ts`).
 - **Logic Layer**:
-  Express 5 API router (`src/server/app.ts`), `node:sqlite` relational storage (`db.ts`), token-hashed worker authentication, base-model compatibility & license conflict guards, consent withdrawal enforcement (`410 Gone`), and strict SHA-256 verification before mirroring.
+  Express 5 API router (`src/server/app.ts`), `node:sqlite` relational storage & transactional RACE tables (`db.ts`), `LicenseNormalizer` & `LicenseCompatibilityEngine` (`src/server/race/`), live hash/signature drift invalidation, token-hashed worker authentication, consent withdrawal enforcement (`410 Gone`), and strict SHA-256 verification before mirroring.
 - **Output Layer**:
-  Signed Rights Manifests (`.json`), `.safetensors` weights, `/federation/catalog.json` discovery feeds, A1111 prompt snippets, ComfyUI `.lc-recipe.json` files, installable standalone PWA app, and live SSE training progress streams.
+  Signed Rights Manifests (v1.x & v2.0 `.json`), `.safetensors` weights, `/federation/catalog.json` discovery feeds, A1111 prompt snippets, ComfyUI `.lc-recipe.json` files, immutable provenance records, installable standalone PWA app, and live SSE training progress streams.
 
 ---
 

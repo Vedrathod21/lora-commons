@@ -86,6 +86,79 @@ export interface StoredFederatedModel {
   synced_at: string;
 }
 
+export interface StoredRightsEvaluation {
+  evaluation_id: string;
+  input_fingerprint: string;
+  requested_operation: string;
+  strict_trust: number;
+  overall_decision: string;
+  technical_compatible: number;
+  licensing_decision: string;
+  can_create_composition: number;
+  status: string;
+  invalidation_reason: string | null;
+  parent_hashes_json: string;
+  result_json: string;
+  created_at: string;
+  invalidated_at: string | null;
+}
+
+export interface StoredComposition {
+  composition_id: string;
+  evaluation_id: string;
+  name: string;
+  creator: string;
+  base_model: string;
+  requested_operation: string;
+  overall_decision: string;
+  manifest_version: string;
+  manifest_path: string;
+  manifest_hash: string;
+  a1111_prompt: string;
+  acknowledgements_json: string;
+  manifest_json: string;
+  created_at: string;
+}
+
+export interface StoredCompositionParent {
+  composition_id: string;
+  parent_index: number;
+  adapter_id: string;
+  adapter_name: string;
+  creator: string;
+  original_license_id: string;
+  normalized_license_id: string;
+  weight: number;
+  file_hash: string;
+  manifest_hash: string | null;
+  signature_status: string;
+  evaluation_result: string;
+}
+
+export interface StoredProvenanceRecord {
+  record_id: string;
+  artifact_id: string;
+  artifact_type: string;
+  parent_ids_json: string;
+  dataset_ids_json: string;
+  preserved_licenses_json: string;
+  preserved_attributions_json: string;
+  manifest_hash: string;
+  signature_key_id: string | null;
+  created_at: string;
+}
+
+export interface StoredRightsAuditEvent {
+  event_id: string;
+  event_type: string;
+  evaluation_id: string | null;
+  composition_id: string | null;
+  decision: string | null;
+  actor: string;
+  details_json: string;
+  created_at: string;
+}
+
 export function initDatabase(dataDir: string): DatabaseSync {
   fs.mkdirSync(dataDir, { recursive: true });
   const dbPath = path.join(dataDir, 'lora_commons.db');
@@ -177,6 +250,78 @@ export function initDatabase(dataDir: string): DatabaseSync {
       manifest_url TEXT NOT NULL,
       manifest_json TEXT NOT NULL DEFAULT '{}',
       synced_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS rights_evaluations (
+      evaluation_id TEXT PRIMARY KEY,
+      input_fingerprint TEXT NOT NULL,
+      requested_operation TEXT NOT NULL,
+      strict_trust INTEGER NOT NULL DEFAULT 0,
+      overall_decision TEXT NOT NULL,
+      technical_compatible INTEGER NOT NULL,
+      licensing_decision TEXT NOT NULL,
+      can_create_composition INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      invalidation_reason TEXT,
+      parent_hashes_json TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      invalidated_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_rights_evaluations_fingerprint ON rights_evaluations(input_fingerprint);
+    CREATE TABLE IF NOT EXISTS compositions (
+      composition_id TEXT PRIMARY KEY,
+      evaluation_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      creator TEXT NOT NULL,
+      base_model TEXT NOT NULL,
+      requested_operation TEXT NOT NULL,
+      overall_decision TEXT NOT NULL,
+      manifest_version TEXT NOT NULL DEFAULT '2.0',
+      manifest_path TEXT NOT NULL,
+      manifest_hash TEXT NOT NULL,
+      a1111_prompt TEXT NOT NULL,
+      acknowledgements_json TEXT NOT NULL,
+      manifest_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS composition_parents (
+      composition_id TEXT NOT NULL,
+      parent_index INTEGER NOT NULL,
+      adapter_id TEXT NOT NULL,
+      adapter_name TEXT NOT NULL,
+      creator TEXT NOT NULL,
+      original_license_id TEXT NOT NULL,
+      normalized_license_id TEXT NOT NULL,
+      weight REAL NOT NULL,
+      file_hash TEXT NOT NULL,
+      manifest_hash TEXT,
+      signature_status TEXT NOT NULL,
+      evaluation_result TEXT NOT NULL,
+      PRIMARY KEY (composition_id, parent_index)
+    );
+    CREATE INDEX IF NOT EXISTS idx_composition_parents_adapter ON composition_parents(adapter_id);
+    CREATE TABLE IF NOT EXISTS provenance_records (
+      record_id TEXT PRIMARY KEY,
+      artifact_id TEXT NOT NULL,
+      artifact_type TEXT NOT NULL,
+      parent_ids_json TEXT NOT NULL,
+      dataset_ids_json TEXT NOT NULL,
+      preserved_licenses_json TEXT NOT NULL,
+      preserved_attributions_json TEXT NOT NULL,
+      manifest_hash TEXT NOT NULL,
+      signature_key_id TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_provenance_artifact ON provenance_records(artifact_id);
+    CREATE TABLE IF NOT EXISTS rights_audit_events (
+      event_id TEXT PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      evaluation_id TEXT,
+      composition_id TEXT,
+      decision TEXT,
+      actor TEXT NOT NULL,
+      details_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
     );
   `);
 
@@ -606,5 +751,268 @@ export class CommonsStore {
       )
       .get(uid) as StoredFederatedModel | undefined;
     return row ?? null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Rights-Aware Composition Engine (RACE) Persistence & Audit History
+  // -------------------------------------------------------------------------
+  insertRightsEvaluation(ev: StoredRightsEvaluation): void {
+    this.db
+      .prepare(
+        `INSERT INTO rights_evaluations (
+          evaluation_id, input_fingerprint, requested_operation, strict_trust,
+          overall_decision, technical_compatible, licensing_decision, can_create_composition,
+          status, invalidation_reason, parent_hashes_json, result_json, created_at, invalidated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        ev.evaluation_id,
+        ev.input_fingerprint,
+        ev.requested_operation,
+        ev.strict_trust,
+        ev.overall_decision,
+        ev.technical_compatible,
+        ev.licensing_decision,
+        ev.can_create_composition,
+        ev.status,
+        ev.invalidation_reason,
+        ev.parent_hashes_json,
+        ev.result_json,
+        ev.created_at,
+        ev.invalidated_at
+      );
+  }
+
+  getRightsEvaluation(evaluationId: string): StoredRightsEvaluation | null {
+    const row = this.db
+      .prepare(
+        `SELECT evaluation_id, input_fingerprint, requested_operation, strict_trust,
+                overall_decision, technical_compatible, licensing_decision, can_create_composition,
+                status, invalidation_reason, parent_hashes_json, result_json, created_at, invalidated_at
+         FROM rights_evaluations WHERE evaluation_id = ?`
+      )
+      .get(evaluationId) as StoredRightsEvaluation | undefined;
+    return row ?? null;
+  }
+
+  invalidateRightsEvaluation(evaluationId: string, reason: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE rights_evaluations
+         SET status = 'invalidated', invalidation_reason = ?, invalidated_at = ?
+         WHERE evaluation_id = ? AND status = 'active'`
+      )
+      .run(reason, now, evaluationId);
+  }
+
+  invalidateActiveEvaluationsForAdapter(adapterId: string, reason: string): number {
+    const rows = this.db
+      .prepare(
+        `SELECT evaluation_id, parent_hashes_json
+         FROM rights_evaluations WHERE status = 'active'`
+      )
+      .all() as Array<{ evaluation_id: string; parent_hashes_json: string }>;
+    const now = new Date().toISOString();
+    let count = 0;
+    const stmt = this.db.prepare(
+      `UPDATE rights_evaluations
+       SET status = 'invalidated', invalidation_reason = ?, invalidated_at = ?
+       WHERE evaluation_id = ?`
+    );
+    for (const r of rows) {
+      try {
+        const map = JSON.parse(r.parent_hashes_json) as Record<string, unknown>;
+        if (Object.prototype.hasOwnProperty.call(map, adapterId)) {
+          stmt.run(reason, now, r.evaluation_id);
+          count++;
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return count;
+  }
+
+  createCompositionBundleTransaction(params: {
+    composition: StoredComposition;
+    parents: StoredCompositionParent[];
+    provenance: StoredProvenanceRecord;
+    auditEvent: StoredRightsAuditEvent;
+  }): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO compositions (
+            composition_id, evaluation_id, name, creator, base_model, requested_operation,
+            overall_decision, manifest_version, manifest_path, manifest_hash,
+            a1111_prompt, acknowledgements_json, manifest_json, created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.composition.composition_id,
+          params.composition.evaluation_id,
+          params.composition.name,
+          params.composition.creator,
+          params.composition.base_model,
+          params.composition.requested_operation,
+          params.composition.overall_decision,
+          params.composition.manifest_version,
+          params.composition.manifest_path,
+          params.composition.manifest_hash,
+          params.composition.a1111_prompt,
+          params.composition.acknowledgements_json,
+          params.composition.manifest_json,
+          params.composition.created_at
+        );
+
+      const parentStmt = this.db.prepare(
+        `INSERT INTO composition_parents (
+          composition_id, parent_index, adapter_id, adapter_name, creator,
+          original_license_id, normalized_license_id, weight, file_hash,
+          manifest_hash, signature_status, evaluation_result
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const p of params.parents) {
+        parentStmt.run(
+          p.composition_id,
+          p.parent_index,
+          p.adapter_id,
+          p.adapter_name,
+          p.creator,
+          p.original_license_id,
+          p.normalized_license_id,
+          p.weight,
+          p.file_hash,
+          p.manifest_hash,
+          p.signature_status,
+          p.evaluation_result
+        );
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO provenance_records (
+            record_id, artifact_id, artifact_type, parent_ids_json, dataset_ids_json,
+            preserved_licenses_json, preserved_attributions_json, manifest_hash,
+            signature_key_id, created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.provenance.record_id,
+          params.provenance.artifact_id,
+          params.provenance.artifact_type,
+          params.provenance.parent_ids_json,
+          params.provenance.dataset_ids_json,
+          params.provenance.preserved_licenses_json,
+          params.provenance.preserved_attributions_json,
+          params.provenance.manifest_hash,
+          params.provenance.signature_key_id,
+          params.provenance.created_at
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO rights_audit_events (
+            event_id, event_type, evaluation_id, composition_id, decision, actor, details_json, created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.auditEvent.event_id,
+          params.auditEvent.event_type,
+          params.auditEvent.evaluation_id,
+          params.auditEvent.composition_id,
+          params.auditEvent.decision,
+          params.auditEvent.actor,
+          params.auditEvent.details_json,
+          params.auditEvent.created_at
+        );
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  getComposition(compositionId: string): StoredComposition | null {
+    const row = this.db
+      .prepare(
+        `SELECT composition_id, evaluation_id, name, creator, base_model, requested_operation,
+                overall_decision, manifest_version, manifest_path, manifest_hash,
+                a1111_prompt, acknowledgements_json, manifest_json, created_at
+         FROM compositions WHERE composition_id = ?`
+      )
+      .get(compositionId) as StoredComposition | undefined;
+    return row ?? null;
+  }
+
+  listCompositions(limit = 30): StoredComposition[] {
+    return this.db
+      .prepare(
+        `SELECT composition_id, evaluation_id, name, creator, base_model, requested_operation,
+                overall_decision, manifest_version, manifest_path, manifest_hash,
+                a1111_prompt, acknowledgements_json, manifest_json, created_at
+         FROM compositions ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(limit) as unknown as StoredComposition[];
+  }
+
+  listCompositionParents(compositionId: string): StoredCompositionParent[] {
+    return this.db
+      .prepare(
+        `SELECT composition_id, parent_index, adapter_id, adapter_name, creator,
+                original_license_id, normalized_license_id, weight, file_hash,
+                manifest_hash, signature_status, evaluation_result
+         FROM composition_parents WHERE composition_id = ? ORDER BY parent_index ASC`
+      )
+      .all(compositionId) as unknown as StoredCompositionParent[];
+  }
+
+  getProvenanceByArtifact(artifactId: string): StoredProvenanceRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT record_id, artifact_id, artifact_type, parent_ids_json, dataset_ids_json,
+                preserved_licenses_json, preserved_attributions_json, manifest_hash,
+                signature_key_id, created_at
+         FROM provenance_records WHERE artifact_id = ? ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(artifactId) as StoredProvenanceRecord | undefined;
+    return row ?? null;
+  }
+
+  appendRightsAuditEvent(event: StoredRightsAuditEvent): void {
+    this.db
+      .prepare(
+        `INSERT INTO rights_audit_events (
+          event_id, event_type, evaluation_id, composition_id, decision, actor, details_json, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        event.event_id,
+        event.event_type,
+        event.evaluation_id,
+        event.composition_id,
+        event.decision,
+        event.actor,
+        event.details_json,
+        event.created_at
+      );
+  }
+
+  listRightsAuditEvents(limit = 50): StoredRightsAuditEvent[] {
+    return this.db
+      .prepare(
+        `SELECT event_id, event_type, evaluation_id, composition_id, decision, actor, details_json, created_at
+         FROM rights_audit_events ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(limit) as unknown as StoredRightsAuditEvent[];
   }
 }

@@ -60,6 +60,7 @@ Yes. LoRA Commons exposes a full REST & SSE API (mounted at both `/` and `/api`)
 - `POST /workers/register`, `/workers/poll`, `/workers/heartbeat`, `/workers/jobs/:id/complete`
 - `GET /models`, `POST /models/inspect`, `POST /models/:id/sign`, `POST /models/:id/withdraw`
 - `POST /composer/preview`
+- `POST /api/rights/evaluate-composition`, `POST /api/rights/validate-manifest`, `POST /api/rights/create-composition-manifest`, `GET /api/rights/composition/:id`, `GET /api/rights/provenance/:id`
 - `GET /federation/catalog.json`, `GET/POST /federation/nodes`, `POST /federation/models/:uid/mirror`
 
 ---

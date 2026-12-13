@@ -158,6 +158,160 @@ type ComposerResult = {
   note: string
 }
 
+type DecisionOutcome = 'ALLOW' | 'WARN' | 'BLOCK' | 'REVIEW_REQUIRED'
+
+type OperationType =
+  | 'local_composition'
+  | 'saving_recipe'
+  | 'weight_export'
+  | 'model_publishing'
+  | 'commercial_use'
+  | 'redistribution'
+
+type TriStatePermission = boolean | 'unknown'
+
+type RightsEvaluation = {
+  evaluation_id: string
+  engine_version: string
+  evaluated_at: string
+  requested_operation: OperationType
+  strict_trust: boolean
+  overall_decision: DecisionOutcome
+  requested_operation_decision: DecisionOutcome
+  technical_compatibility: {
+    compatible: boolean
+    base_model_families: string[]
+    tensor_checks: Array<{
+      adapter_id: string
+      name: string
+      valid: boolean
+      inferred_architecture: string
+      is_placeholder: boolean
+      tensor_count: number
+      error?: string
+    }>
+    notes: string[]
+  }
+  licensing_compatibility: {
+    decision: DecisionOutcome
+    commercial_use_allowed: TriStatePermission
+    redistribution_allowed: TriStatePermission
+    derivatives_allowed: TriStatePermission
+    share_alike_obligations: string[]
+    attribution_obligations: Array<{
+      adapter_id: string
+      name: string
+      creator: string
+      license: string
+      text: string
+    }>
+    conflicts: string[]
+    warnings: string[]
+    missing_information: string[]
+    required_user_actions: string[]
+  }
+  operations: Record<
+    OperationType,
+    {
+      operation: OperationType
+      label: string
+      decision: DecisionOutcome
+      allowed: boolean
+      requires_acknowledgement: boolean
+      reasons: string[]
+      required_actions: string[]
+      obligations: string[]
+    }
+  >
+  adapters: Array<{
+    source_adapter_id: string
+    name: string
+    creator: string
+    original_license_id: string
+    normalized_license_id: string
+    license_family: string
+    base_model: string
+    base_family: string
+    weight: number
+    permissions: {
+      personal_use: TriStatePermission
+      commercial_use: TriStatePermission
+      redistribution: TriStatePermission
+      derivatives: TriStatePermission
+      modification: TriStatePermission
+    }
+    verification: {
+      manifest_present: boolean
+      hash_verified: boolean
+      signature_status: 'valid' | 'unsigned' | 'invalid' | 'missing_manifest'
+      signature_key_id: string | null
+      signature_reason: string
+    }
+    evaluation_result: DecisionOutcome
+    reasoning: string[]
+    confidence: 'high' | 'medium' | 'low'
+    missing_information: string[]
+    required_user_actions: string[]
+  }>
+  required_acknowledgements: Array<{
+    id: string
+    category: string
+    label: string
+    required: boolean
+  }>
+  can_create_composition: boolean
+}
+
+type SavedCompositionItem = {
+  composition_id: string
+  evaluation_id: string
+  name: string
+  creator: string
+  base_model: string
+  requested_operation: OperationType
+  overall_decision: DecisionOutcome
+  manifest_version: string
+  manifest_hash: string
+  a1111_prompt: string
+  created_at: string
+}
+
+type CreatedCompositionResponse = {
+  composition_id: string
+  evaluation_id: string
+  manifest_version: string
+  manifest_hash: string
+  a1111_prompt: string
+  overall_decision: DecisionOutcome
+  manifest: Record<string, unknown>
+}
+
+type ManifestValidationReport = {
+  valid: boolean
+  manifest_version: string
+  artifact_type: string
+  errors: string[]
+  warnings: string[]
+  signature_verification: SignatureVerification & { attestation_note: string }
+  hash_verification: {
+    checked: boolean
+    valid: boolean | null
+    reason: string
+  }
+}
+
+function decisionBadgeClass(decision: DecisionOutcome): string {
+  if (decision === 'ALLOW') return 'success'
+  if (decision === 'BLOCK') return 'danger'
+  return 'warn'
+}
+
+function formatPerm(v: TriStatePermission): string {
+  if (v === true) return 'Allowed'
+  if (v === false) return 'Prohibited'
+  return 'Unknown'
+}
+
 function formatBytes(bytes: number): string {
   if (!bytes || bytes < 1024) return `${bytes || 0} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
@@ -233,15 +387,27 @@ function App() {
   const [fedBusy, setFedBusy] = useState(false)
   const [fedNotice, setFedNotice] = useState('')
 
-  // Composer state
+  // Composer & RACE state
   const [composerWeights, setComposerWeights] = useState<Record<string, number>>({})
   const [composerResult, setComposerResult] = useState<ComposerResult | null>(null)
+  const [requestedOperation, setRequestedOperation] = useState<OperationType>('local_composition')
+  const [strictTrust, setStrictTrust] = useState(false)
+  const [compositionName, setCompositionName] = useState('Composed LoRA Recipe')
+  const [compositionCreator, setCompositionCreator] = useState('LoRA Commons User')
+  const [raceEvaluation, setRaceEvaluation] = useState<RightsEvaluation | null>(null)
+  const [raceLoading, setRaceLoading] = useState(false)
+  const [raceAcks, setRaceAcks] = useState<Record<string, boolean>>({})
+  const [creatingManifest, setCreatingManifest] = useState(false)
+  const [createdComposition, setCreatedComposition] = useState<CreatedCompositionResponse | null>(null)
+  const [savedCompositions, setSavedCompositions] = useState<SavedCompositionItem[]>([])
+  const [inspectedProvenance, setInspectedProvenance] = useState<Record<string, unknown> | null>(null)
+  const [manifestValidation, setManifestValidation] = useState<ManifestValidationReport | null>(null)
   const [copiedPrompt, setCopiedPrompt] = useState(false)
   const [error, setError] = useState('')
 
   const refresh = useCallback(async () => {
     try {
-      const [h, m, d, j, w, fn, fm] = await Promise.all([
+      const [h, m, d, j, w, fn, fm, rc] = await Promise.all([
         fetch(`${API}/health`).then(r => r.json()),
         fetch(`${API}/models`).then(r => r.json()),
         fetch(`${API}/datasets`).then(r => r.json()),
@@ -249,6 +415,7 @@ function App() {
         fetch(`${API}/workers`).then(r => r.json()),
         fetch(`${API}/federation/nodes`).then(r => r.json()),
         fetch(`${API}/federation/models`).then(r => r.json()),
+        fetch(`${API}/rights/compositions`).then(r => (r.ok ? r.json() : { compositions: [] })),
       ])
       setHealth(h.status)
       setModels(m.models || [])
@@ -258,6 +425,7 @@ function App() {
       setLocalNode(fn.local_node || null)
       setPeerNodes(fn.peers || [])
       setFederatedModels(fm.models || [])
+      setSavedCompositions(rc.compositions || [])
     } catch {
       setHealth('offline')
     }
@@ -465,6 +633,8 @@ function App() {
   async function openModelDetail(modelId: string) {
     setError('')
     setWithdrawReason('')
+    setManifestValidation(null)
+    setInspectedProvenance(null)
     try {
       const r = await fetch(`${API}/models/${modelId}`)
       const text = await r.text()
@@ -472,6 +642,40 @@ function App() {
       setInspectedModel(JSON.parse(text) as ModelDetail)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load model details')
+    }
+  }
+
+  async function handleValidateModelManifest(detail: ModelDetail) {
+    setTrustActionBusy(true)
+    setError('')
+    try {
+      const r = await fetch(`${API}/rights/validate-manifest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          manifest: detail.manifest,
+          model_id: detail.entry.id,
+        }),
+      })
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Manifest validation failed'))
+      setManifestValidation(JSON.parse(text) as ManifestValidationReport)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Manifest validation failed')
+    } finally {
+      setTrustActionBusy(false)
+    }
+  }
+
+  async function handleInspectProvenance(artifactId: string) {
+    setError('')
+    try {
+      const r = await fetch(`${API}/rights/provenance/${artifactId}`)
+      const text = await r.text()
+      if (!r.ok) throw new Error(extractApiError(text, 'Failed to load provenance'))
+      setInspectedProvenance(JSON.parse(text) as Record<string, unknown>)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load provenance')
     }
   }
 
@@ -629,20 +833,74 @@ function App() {
     if (composerIds.length === 0) return
     setError('')
     setCopiedPrompt(false)
+    setRaceLoading(true)
+    setCreatedComposition(null)
+    setRaceAcks({})
+    const weights = composerIds.map(id => composerWeights[id] ?? 0.8)
     try {
-      const r = await fetch(`${API}/composer/preview`, {
+      const [previewRes, evalRes] = await Promise.all([
+        fetch(`${API}/composer/preview`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            lora_ids: composerIds,
+            weights,
+            requested_operation: requestedOperation,
+            strict_trust: strictTrust,
+          }),
+        }),
+        fetch(`${API}/rights/evaluate-composition`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            lora_ids: composerIds,
+            weights,
+            requested_operation: requestedOperation,
+            strict_trust: strictTrust,
+          }),
+        }),
+      ])
+      const previewText = await previewRes.text()
+      if (!previewRes.ok) throw new Error(extractApiError(previewText, 'Composer failed'))
+      const evalText = await evalRes.text()
+      if (!evalRes.ok) throw new Error(extractApiError(evalText, 'Rights evaluation failed'))
+
+      setComposerResult(JSON.parse(previewText) as ComposerResult)
+      const evalBody = JSON.parse(evalText) as { evaluation: RightsEvaluation }
+      setRaceEvaluation(evalBody.evaluation)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Composer failed')
+    } finally {
+      setRaceLoading(false)
+    }
+  }
+
+  async function handleCreateCompositionManifest() {
+    if (!raceEvaluation) return
+    setCreatingManifest(true)
+    setError('')
+    try {
+      const ackIds = Object.entries(raceAcks)
+        .filter(([, checked]) => checked)
+        .map(([id]) => id)
+      const r = await fetch(`${API}/rights/create-composition-manifest`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          lora_ids: composerIds,
-          weights: composerIds.map(id => composerWeights[id] ?? 0.8),
+          evaluation_id: raceEvaluation.evaluation_id,
+          name: compositionName,
+          creator: compositionCreator,
+          acknowledgements: ackIds,
         }),
       })
       const text = await r.text()
-      if (!r.ok) throw new Error(extractApiError(text, 'Composer failed'))
-      setComposerResult(JSON.parse(text) as ComposerResult)
+      if (!r.ok) throw new Error(extractApiError(text, 'Failed to create composition manifest'))
+      setCreatedComposition(JSON.parse(text) as CreatedCompositionResponse)
+      await refresh()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Composer failed')
+      setError(err instanceof Error ? err.message : 'Failed to create composition manifest')
+    } finally {
+      setCreatingManifest(false)
     }
   }
 
@@ -653,6 +911,16 @@ function App() {
     const a = document.createElement('a')
     a.href = url
     a.download = 'lora-commons-recipe.lc-recipe.json'
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  function downloadJsonFile(filename: string, data: unknown) {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
     a.click()
     URL.revokeObjectURL(url)
   }
@@ -1079,10 +1347,10 @@ function App() {
 
         {page === 'composer' && (
           <section style={{ padding: '2.5rem 0' }}>
-            <h2 className="section-title">LoRA Composer</h2>
+            <h2 className="section-title">Rights-Aware LoRA Composer (RACE)</h2>
             <div className="card">
               <p className="muted" style={{ marginBottom: '1rem' }}>
-                Select published LoRAs, tune individual adapter weights, check base-model compatibility, and export a composition recipe.
+                Select published LoRAs, tune weights, evaluate technical vs. licensing compatibility across 6 operations, and generate a signed Rights Manifest v2.0 with full provenance preservation.
               </p>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '1.25rem' }}>
                 {models.filter(m => m.status !== 'withdrawn').map(m => {
@@ -1095,7 +1363,7 @@ function App() {
                       style={{ borderColor: on ? 'var(--cd-gold)' : undefined, color: on ? 'var(--cd-gold)' : undefined }}
                       onClick={() => toggleComposerModel(m.id)}
                     >
-                      {on ? '✓ ' : ''}{m.name}
+                      {on ? '✓ ' : ''}{m.name} ({m.license || 'CC-BY-4.0'})
                     </button>
                   )
                 })}
@@ -1112,7 +1380,9 @@ function App() {
                         <div className="row-between" style={{ marginBottom: '0.4rem' }}>
                           <div>
                             <strong>{model.name}</strong>{' '}
-                            <span className="muted" style={{ fontSize: '0.8rem' }}>({model.base_model})</span>
+                            <span className="muted" style={{ fontSize: '0.8rem' }}>
+                              ({model.base_model} · {model.license || 'CC-BY-4.0'})
+                            </span>
                           </div>
                           <span className="gold" style={{ fontFamily: 'monospace' }}>weight: {w.toFixed(2)}</span>
                         </div>
@@ -1133,25 +1403,255 @@ function App() {
                 </div>
               )}
 
-              <button onClick={runComposer} disabled={composerIds.length === 0}>Preview Composition</button>
+              <div className="grid grid-2" style={{ gap: '0.85rem', marginBottom: '1rem', alignItems: 'end' }}>
+                <div>
+                  <label className="label">Target Operation</label>
+                  <select
+                    className="input"
+                    value={requestedOperation}
+                    onChange={e => setRequestedOperation(e.target.value as OperationType)}
+                  >
+                    <option value="local_composition">Local Composition (Personal / Research)</option>
+                    <option value="saving_recipe">Saving Composition Recipe</option>
+                    <option value="weight_export">Weight Export (Safetensors)</option>
+                    <option value="model_publishing">Model Publishing (Catalog / Hub)</option>
+                    <option value="commercial_use">Commercial Use</option>
+                    <option value="redistribution">Redistribution</option>
+                  </select>
+                </div>
+                <div style={{ display: 'flex', gap: '1rem', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                    <input type="checkbox" checked={strictTrust} onChange={e => setStrictTrust(e.target.checked)} />
+                    Strict Trust Mode (Require Ed25519 Signed Parents)
+                  </label>
+                  <button onClick={runComposer} disabled={composerIds.length === 0 || raceLoading}>
+                    {raceLoading ? 'Evaluating…' : 'Evaluate Rights & Preview'}
+                  </button>
+                </div>
+              </div>
 
-              {composerResult && (
+              {raceEvaluation && (
                 <div style={{ marginTop: '1.5rem', borderTop: '1px solid var(--cd-border)', paddingTop: '1.25rem' }}>
-                  <div className="row-between" style={{ marginBottom: '0.75rem' }}>
-                    <span className={`badge ${composerResult.compatible ? 'success' : 'danger'}`}>
-                      {composerResult.compatible ? 'Compatible Architecture' : 'Base Model Mismatch'}
-                    </span>
-                    <button type="button" className="btn-sm" onClick={downloadComposerRecipe}>Export Recipe JSON</button>
+                  {/* Clear Decision Banner */}
+                  <div
+                    style={{
+                      padding: '1rem',
+                      borderRadius: '10px',
+                      marginBottom: '1.25rem',
+                      background: 'var(--cd-midnight)',
+                      border: `1px solid ${
+                        raceEvaluation.overall_decision === 'ALLOW'
+                          ? '#3EE89A66'
+                          : raceEvaluation.overall_decision === 'BLOCK'
+                            ? '#c8505088'
+                            : '#e8a83e88'
+                      }`,
+                    }}
+                  >
+                    <div className="row-between">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                        <span className={`badge ${decisionBadgeClass(raceEvaluation.overall_decision)}`}>
+                          {raceEvaluation.overall_decision.replace('_', ' ')}
+                        </span>
+                        <strong>
+                          Target Operation: {raceEvaluation.operations[raceEvaluation.requested_operation]?.label}
+                        </strong>
+                      </div>
+                      <span className="muted" style={{ fontSize: '0.75rem', fontFamily: 'monospace' }}>
+                        {raceEvaluation.evaluation_id} · {raceEvaluation.engine_version}
+                      </span>
+                    </div>
+                    <p className="muted" style={{ fontSize: '0.85rem', marginTop: '0.5rem' }}>
+                      {raceEvaluation.operations[raceEvaluation.requested_operation]?.reasons.join(' ')}
+                    </p>
                   </div>
 
-                  {composerResult.warnings.length > 0 && (
-                    <div style={{ marginBottom: '1rem', padding: '0.75rem', borderRadius: '8px', border: '1px solid #e8a83e66', color: '#f0c06d', fontSize: '0.85rem' }}>
-                      {composerResult.warnings.map((w, idx) => <div key={idx}>{w}</div>)}
+                  {/* Technical vs Licensing Compatibility (Strictly Separated) */}
+                  <div className="grid grid-2" style={{ marginBottom: '1.25rem' }}>
+                    <div style={{ padding: '1rem', background: 'var(--cd-midnight)', borderRadius: '10px', border: '1px solid var(--cd-border)' }}>
+                      <div className="row-between" style={{ marginBottom: '0.6rem' }}>
+                        <label className="label" style={{ marginBottom: 0 }}>Technical Compatibility</label>
+                        <span className={`badge ${raceEvaluation.technical_compatibility.compatible ? 'success' : 'danger'}`}>
+                          {raceEvaluation.technical_compatibility.compatible ? 'Compatible' : 'Incompatible'}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '0.84rem' }}>
+                        <strong>Families:</strong> {raceEvaluation.technical_compatibility.base_model_families.join(', ')}
+                      </div>
+                      {raceEvaluation.technical_compatibility.notes.length > 0 ? (
+                        <ul style={{ marginTop: '0.5rem', paddingLeft: '1.1rem', fontSize: '0.8rem', color: '#f0c06d' }}>
+                          {raceEvaluation.technical_compatibility.notes.map((n, i) => <li key={i}>{n}</li>)}
+                        </ul>
+                      ) : (
+                        <p className="muted" style={{ fontSize: '0.8rem', marginTop: '0.4rem' }}>
+                          All parent Safetensors headers and base architectures passed technical checks.
+                        </p>
+                      )}
+                    </div>
+
+                    <div style={{ padding: '1rem', background: 'var(--cd-midnight)', borderRadius: '10px', border: '1px solid var(--cd-border)' }}>
+                      <div className="row-between" style={{ marginBottom: '0.6rem' }}>
+                        <label className="label" style={{ marginBottom: 0 }}>Licensing Compatibility</label>
+                        <span className={`badge ${decisionBadgeClass(raceEvaluation.licensing_compatibility.decision)}`}>
+                          {raceEvaluation.licensing_compatibility.decision.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', fontSize: '0.78rem', marginBottom: '0.5rem' }}>
+                        <span className="badge">Commercial: {formatPerm(raceEvaluation.licensing_compatibility.commercial_use_allowed)}</span>
+                        <span className="badge">Redistribution: {formatPerm(raceEvaluation.licensing_compatibility.redistribution_allowed)}</span>
+                        <span className="badge">Derivatives: {formatPerm(raceEvaluation.licensing_compatibility.derivatives_allowed)}</span>
+                      </div>
+                      {raceEvaluation.licensing_compatibility.conflicts.map((c, i) => (
+                        <div key={i} style={{ fontSize: '0.8rem', color: '#ff9c9c', marginTop: '0.3rem' }}>• {c}</div>
+                      ))}
+                      {raceEvaluation.licensing_compatibility.warnings.map((w, i) => (
+                        <div key={i} style={{ fontSize: '0.8rem', color: '#f0c06d', marginTop: '0.3rem' }}>• {w}</div>
+                      ))}
+                      {raceEvaluation.licensing_compatibility.missing_information.map((m, i) => (
+                        <div key={i} style={{ fontSize: '0.8rem', color: 'var(--cd-platinum)', marginTop: '0.3rem' }}>• Missing: {m}</div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 6-Operation Decision Matrix */}
+                  <label className="label">Per-Operation Rights Matrix</label>
+                  <div className="grid grid-2" style={{ gap: '0.75rem', marginBottom: '1.25rem' }}>
+                    {Object.values(raceEvaluation.operations).map(op => (
+                      <div key={op.operation} style={{ padding: '0.75rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)' }}>
+                        <div className="row-between">
+                          <strong style={{ fontSize: '0.88rem' }}>{op.label}</strong>
+                          <span className={`badge ${decisionBadgeClass(op.decision)}`}>{op.decision.replace('_', ' ')}</span>
+                        </div>
+                        <p className="muted" style={{ fontSize: '0.78rem', marginTop: '0.35rem' }}>{op.reasons[0]}</p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Per-Adapter Explanations */}
+                  <label className="label">Parent Adapter Provenance & License Breakdown</label>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', marginBottom: '1.25rem' }}>
+                    {raceEvaluation.adapters.map(ad => (
+                      <div key={ad.source_adapter_id} style={{ padding: '0.9rem', background: 'var(--cd-midnight)', borderRadius: '10px', border: '1px solid var(--cd-border)' }}>
+                        <div className="row-between">
+                          <div>
+                            <strong>{ad.name}</strong>{' '}
+                            <span className="muted" style={{ fontSize: '0.82rem' }}>by {ad.creator} · weight {ad.weight}</span>
+                          </div>
+                          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                            <span className="badge">{ad.original_license_id}</span>
+                            <span className={`badge ${ad.verification.hash_verified ? 'success' : 'danger'}`}>
+                              {ad.verification.hash_verified ? 'SHA-256 OK' : 'Hash Mismatch'}
+                            </span>
+                            <span className={`badge ${ad.verification.signature_status === 'valid' ? 'success' : ad.verification.signature_status === 'invalid' ? 'danger' : 'warn'}`}>
+                              Sig: {ad.verification.signature_status}
+                            </span>
+                            <span className={`badge ${decisionBadgeClass(ad.evaluation_result)}`}>
+                              {ad.evaluation_result.replace('_', ' ')}
+                            </span>
+                          </div>
+                        </div>
+                        <div style={{ fontSize: '0.78rem', color: 'var(--cd-silver)', marginTop: '0.45rem' }}>
+                          Confidence: <strong>{ad.confidence}</strong> · Commercial: {formatPerm(ad.permissions.commercial_use)} · Redistribution: {formatPerm(ad.permissions.redistribution)} · Derivatives: {formatPerm(ad.permissions.derivatives)}
+                        </div>
+                        <div className="muted" style={{ fontSize: '0.78rem', marginTop: '0.35rem' }}>
+                          {ad.reasoning.join(' ')}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Rights Review Summary & Manifest v2.0 Creation */}
+                  <div style={{ padding: '1rem', background: 'var(--cd-midnight)', borderRadius: '10px', border: '1px solid var(--cd-border)', marginBottom: '1.25rem' }}>
+                    <h3 style={{ marginBottom: '0.6rem', fontSize: '1.1rem' }}>Rights Review Summary & Manifest v2.0</h3>
+                    <div className="grid grid-2" style={{ gap: '0.75rem', marginBottom: '0.85rem' }}>
+                      <div>
+                        <label className="label">Composition Name</label>
+                        <input
+                          className="input"
+                          value={compositionName}
+                          onChange={e => setCompositionName(e.target.value)}
+                          maxLength={120}
+                        />
+                      </div>
+                      <div>
+                        <label className="label">Composer / Maintainer</label>
+                        <input
+                          className="input"
+                          value={compositionCreator}
+                          onChange={e => setCompositionCreator(e.target.value)}
+                          maxLength={100}
+                        />
+                      </div>
+                    </div>
+
+                    {raceEvaluation.required_acknowledgements.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginBottom: '0.9rem' }}>
+                        <label className="label" style={{ marginBottom: 0 }}>Mandatory Rights Acknowledgements</label>
+                        {raceEvaluation.required_acknowledgements.map(ack => (
+                          <label key={ack.id} style={{ display: 'flex', alignItems: 'flex-start', gap: '0.5rem', fontSize: '0.83rem', cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(raceAcks[ack.id])}
+                              onChange={e => setRaceAcks(prev => ({ ...prev, [ack.id]: e.target.checked }))}
+                            />
+                            <span>{ack.label}</span>
+                          </label>
+                        ))}
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        disabled={
+                          creatingManifest ||
+                          !raceEvaluation.can_create_composition ||
+                          (raceEvaluation.strict_trust && raceEvaluation.overall_decision === 'REVIEW_REQUIRED') ||
+                          raceEvaluation.required_acknowledgements.some(a => a.required && !raceAcks[a.id])
+                        }
+                        onClick={handleCreateCompositionManifest}
+                      >
+                        {creatingManifest ? 'Signing Manifest v2.0…' : 'Create Rights Manifest v2.0'}
+                      </button>
+                      {composerResult && (
+                        <button type="button" className="btn-sm" onClick={downloadComposerRecipe}>Export ComfyUI Recipe</button>
+                      )}
+                    </div>
+                  </div>
+
+                  {createdComposition && (
+                    <div style={{ padding: '1rem', background: 'var(--cd-midnight)', borderRadius: '10px', border: '1px solid var(--cd-gold)', marginBottom: '1.25rem' }}>
+                      <div className="row-between" style={{ marginBottom: '0.5rem' }}>
+                        <strong className="gold">Signed Rights Manifest v2.0 Created ({createdComposition.composition_id})</strong>
+                        <div style={{ display: 'flex', gap: '0.5rem' }}>
+                          <button
+                            type="button"
+                            className="btn-sm"
+                            onClick={() => downloadJsonFile(`${createdComposition.composition_id}.manifest-v2.json`, createdComposition.manifest)}
+                          >
+                            Download Manifest v2.0
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-sm"
+                            onClick={() => handleInspectProvenance(createdComposition.composition_id)}
+                          >
+                            Inspect Provenance
+                          </button>
+                        </div>
+                      </div>
+                      <p className="muted" style={{ fontSize: '0.78rem' }}>
+                        Manifest SHA-256: <span style={{ fontFamily: 'monospace' }}>{createdComposition.manifest_hash}</span> · Ed25519 signature establishes manifest integrity and node key control (not legal copyright ownership).
+                      </p>
                     </div>
                   )}
+                </div>
+              )}
 
+              {composerResult && (
+                <div style={{ marginTop: '1rem' }}>
                   <label className="label">Prompt Token Snippet</label>
-                  <div className="row-between" style={{ padding: '0.6rem 0.8rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)', marginBottom: '1rem' }}>
+                  <div className="row-between" style={{ padding: '0.6rem 0.8rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)' }}>
                     <code style={{ fontSize: '0.8rem', color: 'var(--cd-silver)', wordBreak: 'break-all' }}>
                       {composerResult.a1111_prompt}
                     </code>
@@ -1166,13 +1666,44 @@ function App() {
                       {copiedPrompt ? 'Copied' : 'Copy'}
                     </button>
                   </div>
-
-                  <pre style={{ fontSize: '0.8rem', color: 'var(--cd-silver)', overflow: 'auto' }}>
-                    {JSON.stringify(composerResult, null, 2)}
-                  </pre>
                 </div>
               )}
             </div>
+
+            {savedCompositions.length > 0 && (
+              <div className="card" style={{ marginTop: '1.5rem' }}>
+                <h3 style={{ marginBottom: '0.85rem' }}>Persisted Composition Manifests (v2.0)</h3>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                  {savedCompositions.map(c => (
+                    <div key={c.composition_id} className="row-between" style={{ padding: '0.75rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)', fontSize: '0.85rem' }}>
+                      <div>
+                        <strong>{c.name}</strong> <span className="muted">({c.composition_id} · {c.requested_operation})</span>
+                        <div className="muted" style={{ fontSize: '0.75rem' }}>
+                          {c.creator} · {c.base_model}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                        <span className={`badge ${decisionBadgeClass(c.overall_decision)}`}>{c.overall_decision}</span>
+                        <a className="btn btn-sm" href={`${API}/rights/composition/${c.composition_id}/manifest`} target="_blank" rel="noreferrer">Manifest</a>
+                        <button type="button" className="btn-sm" onClick={() => handleInspectProvenance(c.composition_id)}>Provenance</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {inspectedProvenance && page === 'composer' && (
+              <div className="card" style={{ marginTop: '1.5rem' }}>
+                <div className="row-between" style={{ marginBottom: '0.75rem' }}>
+                  <h3 style={{ marginBottom: 0 }}>Immutable Provenance Record</h3>
+                  <button type="button" className="btn-sm" onClick={() => setInspectedProvenance(null)}>Close</button>
+                </div>
+                <pre style={{ fontSize: '0.78rem', color: 'var(--cd-silver)', background: 'var(--cd-midnight)', padding: '0.75rem', borderRadius: '8px', overflow: 'auto', maxHeight: '320px' }}>
+                  {JSON.stringify(inspectedProvenance, null, 2)}
+                </pre>
+              </div>
+            )}
           </section>
         )}
         {page === 'federation' && (
@@ -1422,8 +1953,23 @@ function App() {
             </div>
 
             <div style={{ padding: '0.85rem', background: 'var(--cd-midnight)', borderRadius: '8px', border: '1px solid var(--cd-border)', marginBottom: '1rem' }}>
-              <label className="label">Trust & Consent Governance</label>
+              <label className="label">Trust, Validation & Consent Governance</label>
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="btn-sm"
+                  disabled={trustActionBusy}
+                  onClick={() => handleValidateModelManifest(inspectedModel)}
+                >
+                  Validate Manifest & Hash
+                </button>
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => handleInspectProvenance(inspectedModel.entry.id)}
+                >
+                  Inspect Provenance
+                </button>
                 {!inspectedModel.signature_verification?.valid && (
                   <button
                     type="button"
@@ -1456,6 +2002,26 @@ function App() {
                   </>
                 )}
               </div>
+              {manifestValidation && (
+                <div style={{ marginTop: '0.75rem', fontSize: '0.8rem', borderTop: '1px solid var(--cd-border)', paddingTop: '0.65rem' }}>
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '0.35rem' }}>
+                    <span className={`badge ${manifestValidation.valid ? 'success' : 'danger'}`}>
+                      {manifestValidation.valid ? 'Manifest Valid' : 'Validation Failed'}
+                    </span>
+                    <span className="badge">v{manifestValidation.manifest_version}</span>
+                    <span className={`badge ${manifestValidation.hash_verification.valid ? 'success' : 'danger'}`}>
+                      {manifestValidation.hash_verification.reason}
+                    </span>
+                  </div>
+                  {manifestValidation.errors.map((err, i) => <div key={i} style={{ color: '#ff9c9c' }}>• {err}</div>)}
+                  {manifestValidation.warnings.map((w, i) => <div key={i} style={{ color: '#f0c06d' }}>• {w}</div>)}
+                </div>
+              )}
+              {inspectedProvenance && page === 'library' && (
+                <pre style={{ marginTop: '0.75rem', fontSize: '0.75rem', color: 'var(--cd-silver)', overflow: 'auto', maxHeight: '160px' }}>
+                  {JSON.stringify(inspectedProvenance, null, 2)}
+                </pre>
+              )}
             </div>
 
             <label className="label">Full SHA-256 Digest</label>

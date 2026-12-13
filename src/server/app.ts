@@ -31,6 +31,7 @@ import {
   resolveInsideDir,
   sanitizeFilename,
 } from './validators.ts';
+import { RightsEvaluationService, RightsServiceError } from './race/rightsService.ts';
 
 export interface RightsPermissions {
   personal_use: boolean;
@@ -266,6 +267,7 @@ export function createApp(options?: {
   const nodeKeys = loadOrCreateNodeKeyPair(dataDir);
   const db = initDatabase(dataDir);
   const store = new CommonsStore(db);
+  const rightsService = new RightsEvaluationService({ store, nodeKeys, dataDir });
   const jobSubscribers = new Map<string, Set<Response>>();
 
   function emitJobUpdate(job: StoredJob): void {
@@ -456,6 +458,7 @@ export function createApp(options?: {
         'Model Exporter & Safetensors Inspector',
         'Commons Library (Search, Filter & Trust Badges)',
         'Cryptographic Trust (Ed25519 Manifest Signing & Withdrawal)',
+        'Rights-Aware Composition Engine (RACE v2.0 & Provenance)',
         'Cross-Node Federation Sync & Verifiable Mirroring',
         'Progressive Web App (Offline Cache & Installable)',
       ],
@@ -1340,6 +1343,7 @@ export function createApp(options?: {
       signature_valid: 1,
     };
     store.upsertModel(updated);
+    store.invalidateActiveEvaluationsForAdapter(modelId, `Parent adapter ${modelId} manifest was re-signed.`);
 
     res.json({
       entry: serializeModel(updated),
@@ -1379,6 +1383,7 @@ export function createApp(options?: {
       signature_valid: 1,
     };
     store.upsertModel(updated);
+    store.invalidateActiveEvaluationsForAdapter(modelId, `Parent adapter ${modelId} was withdrawn.`);
 
     res.json({
       entry: serializeModel(updated),
@@ -1457,10 +1462,15 @@ export function createApp(options?: {
   );
 
   // -------------------------------------------------------------------------
-  // LoRA Composer & Federation Stub
+  // LoRA Composer & Rights-Aware Composition Engine (RACE)
   // -------------------------------------------------------------------------
   apiRouter.post('/composer/preview', (req: Request, res: Response) => {
-    const body = (req.body ?? {}) as { lora_ids?: unknown; weights?: unknown };
+    const body = (req.body ?? {}) as {
+      lora_ids?: unknown;
+      weights?: unknown;
+      requested_operation?: unknown;
+      strict_trust?: unknown;
+    };
     const loraIds = Array.isArray(body.lora_ids) ? body.lora_ids.map(String) : [];
     const weights = Array.isArray(body.weights) ? body.weights.map(Number) : [];
 
@@ -1532,6 +1542,20 @@ export function createApp(options?: {
       );
     }
 
+    let rightsEvaluation = null;
+    try {
+      const racePreview = rightsService.evaluateComposition({
+        loraIds,
+        weights,
+        requestedOperation: body.requested_operation,
+        strictTrust: body.strict_trust,
+        persist: false,
+      });
+      rightsEvaluation = racePreview.evaluation;
+    } catch {
+      rightsEvaluation = null;
+    }
+
     res.json({
       composition: selected,
       compatible,
@@ -1549,9 +1573,188 @@ export function createApp(options?: {
           base_family: s.base_family,
         })),
       },
-      note: 'Metadata & compatibility preview. Full tensor merging requires a compatible Diffusers/ComfyUI GPU pipeline.',
+      rights_evaluation: rightsEvaluation,
+      note: 'Metadata & rights compatibility evaluation. Full tensor merging requires a compatible Diffusers/ComfyUI GPU pipeline.',
       cloud_dynasty: true,
     });
+  });
+
+  apiRouter.post('/rights/evaluate-composition', mutateLimiter, (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as {
+        lora_ids?: unknown;
+        weights?: unknown;
+        requested_operation?: unknown;
+        strict_trust?: unknown;
+      };
+      if (!Array.isArray(body.lora_ids)) {
+        res.status(400).json({ detail: 'lora_ids array is required' });
+        return;
+      }
+      const loraIds = body.lora_ids.map(String);
+      const weights = Array.isArray(body.weights) ? body.weights.map(Number) : [];
+      const result = rightsService.evaluateComposition({
+        loraIds,
+        weights,
+        requestedOperation: body.requested_operation,
+        strictTrust: body.strict_trust,
+        persist: true,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof RightsServiceError) {
+        res.status(err.statusCode).json({ detail: err.message, ...err.details });
+        return;
+      }
+      res.status(500).json({ detail: 'Failed to evaluate composition rights' });
+    }
+  });
+
+  apiRouter.post('/rights/validate-manifest', mutateLimiter, (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as { manifest?: unknown; model_id?: unknown };
+      if (!body.manifest || typeof body.manifest !== 'object' || Array.isArray(body.manifest)) {
+        res.status(400).json({ detail: 'manifest JSON object is required' });
+        return;
+      }
+      const modelId = typeof body.model_id === 'string' && body.model_id.trim() ? body.model_id.trim() : undefined;
+      const report = rightsService.validateManifest({
+        manifest: body.manifest as Record<string, unknown>,
+        modelId,
+      });
+      res.json(report);
+    } catch (err) {
+      if (err instanceof RightsServiceError) {
+        res.status(err.statusCode).json({ detail: err.message, ...err.details });
+        return;
+      }
+      res.status(500).json({ detail: 'Failed to validate manifest' });
+    }
+  });
+
+  apiRouter.post('/rights/create-composition-manifest', mutateLimiter, (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as {
+        evaluation_id?: unknown;
+        lora_ids?: unknown;
+        weights?: unknown;
+        requested_operation?: unknown;
+        strict_trust?: unknown;
+        name?: unknown;
+        creator?: unknown;
+        acknowledgements?: unknown;
+      };
+      const result = rightsService.createCompositionManifest({
+        evaluationId: typeof body.evaluation_id === 'string' ? body.evaluation_id.trim() : undefined,
+        loraIds: Array.isArray(body.lora_ids) ? body.lora_ids.map(String) : undefined,
+        weights: Array.isArray(body.weights) ? body.weights.map(Number) : undefined,
+        requestedOperation: body.requested_operation,
+        strictTrust: body.strict_trust,
+        name: typeof body.name === 'string' ? body.name : undefined,
+        creator: typeof body.creator === 'string' ? body.creator : undefined,
+        acknowledgements: Array.isArray(body.acknowledgements) ? body.acknowledgements.map(String) : [],
+      });
+      res.status(201).json({
+        composition_id: result.composition.composition_id,
+        evaluation_id: result.composition.evaluation_id,
+        manifest_version: result.composition.manifest_version,
+        manifest_hash: result.composition.manifest_hash,
+        a1111_prompt: result.composition.a1111_prompt,
+        overall_decision: result.composition.overall_decision,
+        manifest: result.manifest,
+        evaluation: result.evaluation,
+      });
+    } catch (err) {
+      if (err instanceof RightsServiceError) {
+        res.status(err.statusCode).json({ detail: err.message, ...err.details });
+        return;
+      }
+      res.status(500).json({ detail: 'Failed to create composition manifest' });
+    }
+  });
+
+  apiRouter.get('/rights/compositions', (_req: Request, res: Response) => {
+    const items = store.listCompositions(50).map((c) => ({
+      composition_id: c.composition_id,
+      evaluation_id: c.evaluation_id,
+      name: c.name,
+      creator: c.creator,
+      base_model: c.base_model,
+      requested_operation: c.requested_operation,
+      overall_decision: c.overall_decision,
+      manifest_version: c.manifest_version,
+      manifest_hash: c.manifest_hash,
+      a1111_prompt: c.a1111_prompt,
+      created_at: c.created_at,
+    }));
+    res.json({ compositions: items });
+  });
+
+  apiRouter.get('/rights/composition/:id', (req: Request, res: Response) => {
+    try {
+      const compId = String(req.params.id);
+      const data = rightsService.getCompositionDetails(compId);
+      res.json({
+        composition: {
+          composition_id: data.composition.composition_id,
+          evaluation_id: data.composition.evaluation_id,
+          name: data.composition.name,
+          creator: data.composition.creator,
+          base_model: data.composition.base_model,
+          requested_operation: data.composition.requested_operation,
+          overall_decision: data.composition.overall_decision,
+          manifest_version: data.composition.manifest_version,
+          manifest_hash: data.composition.manifest_hash,
+          a1111_prompt: data.composition.a1111_prompt,
+          created_at: data.composition.created_at,
+        },
+        parents: data.parents,
+        manifest: data.manifest,
+        provenance: data.provenance,
+      });
+    } catch (err) {
+      if (err instanceof RightsServiceError) {
+        res.status(err.statusCode).json({ detail: err.message });
+        return;
+      }
+      res.status(500).json({ detail: 'Failed to retrieve composition' });
+    }
+  });
+
+  apiRouter.get('/rights/composition/:id/manifest', (req: Request, res: Response) => {
+    try {
+      const compId = String(req.params.id);
+      const data = rightsService.getCompositionDetails(compId);
+      res.type('application/json').send(JSON.stringify(data.manifest, null, 2));
+    } catch (err) {
+      if (err instanceof RightsServiceError) {
+        res.status(err.statusCode).json({ detail: err.message });
+        return;
+      }
+      res.status(500).json({ detail: 'Failed to retrieve composition manifest' });
+    }
+  });
+
+  apiRouter.get('/rights/provenance/:id', (req: Request, res: Response) => {
+    try {
+      const artifactId = String(req.params.id);
+      const provenance = rightsService.getProvenance(artifactId);
+      res.json(provenance);
+    } catch (err) {
+      if (err instanceof RightsServiceError) {
+        res.status(err.statusCode).json({ detail: err.message });
+        return;
+      }
+      res.status(500).json({ detail: 'Failed to retrieve provenance record' });
+    }
+  });
+
+  apiRouter.get('/rights/audit', (_req: Request, res: Response) => {
+    const events = store.listRightsAuditEvents(50).map((e) => ({
+      ...e,
+      details: JSON.parse(e.details_json),
+    }));
+    res.json({ events });
   });
 
   // -------------------------------------------------------------------------
